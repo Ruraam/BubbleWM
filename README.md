@@ -108,3 +108,12 @@ See [docs/ROADMAP.md](docs/ROADMAP.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
+
+## Related projects
+
+- [URAAM](https://github.com/Ruraam/Uraam) — Android ADB application management and debloating toolkit.
+- [Debup](https://github.com/Ruraam/debup) — Hybrid APT and GitHub Releases package manager for Debian-based systems.
+- [Omnish](https://github.com/Ruraam/Omnish) — Lightweight terminal file manager and system console.
+- [ULPM](https://github.com/Ruraam/ulpm) — Rootless, sandboxed Linux application runtime and LPK package format.
+- [BubbleOS](https://github.com/Ruraam/Bubbleos) — Experimental immutable, atomic Linux operating system.
+- [BubbleTerm](https://github.com/Ruraam/BubbleTerm) — Native Wayland terminal emulator written in Rust.
