@@ -118,4 +118,4 @@ GPL-3.0-or-later. See [LICENSE](LICENSE).
 - [BubbleOS](https://github.com/Ruraam/Bubbleos) — Experimental immutable, atomic Linux operating system.
 - [BubbleTerm](https://github.com/Ruraam/BubbleTerm) — Native Wayland terminal emulator written in Rust.
 
-**Project showcase:** [Ruraam Technologies](https://ruraam.github.io/) — discover the other projects in the ecosystem.
+**Project showcase:** [Ruraam Technologies](https://ruraam.github.io/?v=2) — discover the other projects in the ecosystem.
