@@ -21,9 +21,9 @@ use xcursor::{
 
 use crate::{
     config::Config,
+    icons::IconPalette,
     render::Pixmap,
-    theme::{Rgb, ThemeDocument},
-    ui::UiColor,
+    theme::{Rgb, ThemeDocument, manual_palette},
 };
 
 /// Name of the generated cursor theme.
@@ -31,30 +31,26 @@ pub const BUILTIN_THEME: &str = "bubble";
 
 const DESIGN: f32 = 24.0;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CursorPalette {
     outline: [u8; 3],
     fill: [u8; 3],
     shadow: [u8; 3],
+    highlight: [u8; 3],
 }
 
 impl CursorPalette {
     fn from_config(config: &Config) -> Self {
-        let outline = UiColor::from_css(&config.theme.accent, 1.0);
-        let fill = UiColor::from_css(&config.theme.foreground, 1.0);
-        let shadow = UiColor::from_css(&config.theme.background, 1.0);
-        Self {
-            outline: [outline.r, outline.g, outline.b],
-            fill: [fill.r, fill.g, fill.b],
-            shadow: [shadow.r, shadow.g, shadow.b],
-        }
+        Self::from_theme(&manual_palette(&config.theme).colors)
     }
 
     fn from_theme(colors: &crate::theme::SemanticColors) -> Self {
+        let outline = IconPalette::new(colors.surface, colors.primary).ink();
         Self {
-            outline: rgb(colors.primary),
+            outline: [outline.r, outline.g, outline.b],
             fill: rgb(colors.on_surface),
-            shadow: rgb(colors.background),
+            shadow: rgb(colors.glass_shadow),
+            highlight: rgb(colors.glass_highlight),
         }
     }
 }
@@ -80,6 +76,13 @@ enum CursorShape {
     NotAllowed,
     Grab,
     Grabbing,
+    ContextMenu,
+    Help,
+    Progress,
+    Copy,
+    Alias,
+    ZoomIn,
+    ZoomOut,
 }
 
 impl CursorShape {
@@ -87,18 +90,28 @@ impl CursorShape {
         match icon {
             CursorIcon::Text => Self::Text,
             CursorIcon::VerticalText => Self::VerticalText,
-            CursorIcon::Pointer
-            | CursorIcon::Alias
-            | CursorIcon::Copy
-            | CursorIcon::ContextMenu => Self::Pointer,
+            CursorIcon::Pointer => Self::Pointer,
+            CursorIcon::Alias => Self::Alias,
+            CursorIcon::Copy => Self::Copy,
+            CursorIcon::ContextMenu => Self::ContextMenu,
+            CursorIcon::Help | CursorIcon::DndAsk => Self::Help,
+            CursorIcon::Progress => Self::Progress,
+            CursorIcon::ZoomIn => Self::ZoomIn,
+            CursorIcon::ZoomOut => Self::ZoomOut,
             CursorIcon::Crosshair => Self::Crosshair,
             CursorIcon::Cell => Self::Cell,
-            CursorIcon::Move | CursorIcon::AllScroll => Self::Move,
-            CursorIcon::EResize | CursorIcon::WResize | CursorIcon::EwResize => Self::Ew,
-            CursorIcon::NResize | CursorIcon::SResize | CursorIcon::NsResize => Self::Ns,
+            CursorIcon::Move | CursorIcon::AllScroll | CursorIcon::AllResize => Self::Move,
+            CursorIcon::EResize
+            | CursorIcon::WResize
+            | CursorIcon::EwResize
+            | CursorIcon::ColResize => Self::Ew,
+            CursorIcon::NResize
+            | CursorIcon::SResize
+            | CursorIcon::NsResize
+            | CursorIcon::RowResize => Self::Ns,
             CursorIcon::SeResize | CursorIcon::NwResize | CursorIcon::NwseResize => Self::Nwse,
             CursorIcon::NeResize | CursorIcon::SwResize | CursorIcon::NeswResize => Self::Nesw,
-            CursorIcon::Wait | CursorIcon::Progress => Self::Wait,
+            CursorIcon::Wait => Self::Wait,
             CursorIcon::NotAllowed | CursorIcon::NoDrop => Self::NotAllowed,
             CursorIcon::Grab => Self::Grab,
             CursorIcon::Grabbing => Self::Grabbing,
@@ -109,7 +122,13 @@ impl CursorShape {
     /// Hotspot in the 24×24 design grid.
     fn hotspot(self) -> (f32, f32) {
         match self {
-            Self::Arrow => (2.0, 2.0),
+            Self::Arrow
+            | Self::ContextMenu
+            | Self::Help
+            | Self::Progress
+            | Self::Copy
+            | Self::Alias => (2.0, 2.0),
+            Self::ZoomIn | Self::ZoomOut => (9.5, 9.5),
             Self::Pointer | Self::Grab | Self::Grabbing => (10.0, 4.0),
             Self::Text | Self::VerticalText | Self::Crosshair | Self::Cell | Self::Move => {
                 (12.0, 12.0)
@@ -153,9 +172,7 @@ impl CursorThemeImages {
         let palette = theme
             .map(|theme| CursorPalette::from_theme(&theme.colors))
             .unwrap_or_else(|| CursorPalette::from_config(config));
-        let changed = self.palette.outline != palette.outline
-            || self.palette.fill != palette.fill
-            || self.palette.shadow != palette.shadow;
+        let changed = self.palette != palette;
         self.palette = palette;
         changed
     }
@@ -170,10 +187,22 @@ impl CursorThemeImages {
     }
 
     pub fn pixmap(&self, scale: f64) -> Option<(Pixmap, i32, i32)> {
-        let size = (self.size as f64 * scale.max(1.0)).round() as u32;
+        // Keep size and hotspot logical. Oversample fractional outputs so the
+        // compositor can scale the cursor without a second size multiplier.
+        let raster_scale = scale.ceil().clamp(1.0, 4.0) as i32;
+        let size = self.size * raster_scale as u32;
         if self.custom {
             let shape = CursorShape::from_icon(self.icon);
-            return Some(render_shape(shape, size, &self.palette));
+            let (pixels, _, _) = render_shape_pixels(shape, size, &self.palette);
+            let pixmap =
+                Pixmap::from_scaled_rgba(&pixels, (size as i32, size as i32).into(), raster_scale);
+            let (x, y) = shape.hotspot();
+            let factor = self.size as f32 / DESIGN;
+            return Some((
+                pixmap,
+                (x * factor).round() as i32,
+                (y * factor).round() as i32,
+            ));
         }
 
         let theme = self.theme.as_ref()?;
@@ -182,14 +211,12 @@ impl CursorThemeImages {
             vec![fallback_image(size)]
         });
         let image = nearest_image(size, &images);
-        let width = image.width as i32;
-        let height = image.height as i32;
-        let pixels = image.pixels_rgba.clone();
-        let pixmap = Pixmap::from_rgba(&pixels, (0, 0).into(), Size::from((width, height)));
+        let size = (image.width as i32, image.height as i32).into();
+        let pixmap = Pixmap::from_scaled_rgba(&image.pixels_rgba, size, raster_scale);
         Some((
             pixmap,
-            (image.xhot as f64 * scale).round() as i32,
-            (image.yhot as f64 * scale).round() as i32,
+            (image.xhot as f64 / f64::from(raster_scale)).round() as i32,
+            (image.yhot as f64 / f64::from(raster_scale)).round() as i32,
         ))
     }
 }
@@ -217,20 +244,7 @@ fn load_icon(
     parse_xcursor(&data).ok_or_else(|| "invalid xcursor file".into())
 }
 
-/// Renders a cursor shape at `size` physical pixels.
-fn render_shape(shape: CursorShape, size: u32, palette: &CursorPalette) -> (Pixmap, i32, i32) {
-    let (rgba, hot_x, hot_y) = render_shape_pixels(shape, size, palette);
-    (
-        Pixmap::from_rgba(
-            &rgba,
-            (0, 0).into(),
-            Size::from((size.max(8) as i32, size.max(8) as i32)),
-        ),
-        hot_x,
-        hot_y,
-    )
-}
-
+/// Rasterizes a cursor at `size` physical pixels with a physical hotspot.
 fn render_shape_pixels(
     shape: CursorShape,
     size: u32,
@@ -242,48 +256,63 @@ fn render_shape_pixels(
     let fill = solid(palette.fill, 250);
     let outline = solid(palette.outline, 255);
     let shadow = solid(palette.shadow, 130);
-    let highlight = solid(palette.fill, 190);
+    let highlight = solid(palette.highlight, 190);
 
     let line = (1.55 * scale).max(1.1);
     let outline_width = (2.9 * scale).max(1.8);
     let shadow_width = (3.8 * scale).max(2.4);
 
     match shape {
-        CursorShape::Arrow => {
-            let points = [
-                (2.0, 2.0),
-                (2.0, 20.2),
-                (6.8, 15.6),
-                (10.0, 22.0),
-                (13.3, 20.5),
-                (10.0, 14.3),
-                (16.4, 14.3),
-            ];
-            if let Some(path) = polygon(&points, scale) {
-                fill_path(
-                    &mut pixmap,
-                    &path,
-                    &shadow,
-                    Transform::from_translate(0.8, 1.0),
-                );
-                fill_path(&mut pixmap, &path, &fill, Transform::identity());
-                stroke_path(
-                    &mut pixmap,
-                    &path,
-                    &outline,
-                    line * 0.95,
-                    Transform::identity(),
-                );
+        CursorShape::Arrow
+        | CursorShape::ContextMenu
+        | CursorShape::Help
+        | CursorShape::Progress
+        | CursorShape::Alias
+        | CursorShape::Copy => {
+            let path = arrow_path(scale);
+            let offset = Transform::from_translate(0.65 * scale, 0.85 * scale);
+            fill_path(&mut pixmap, &path, &shadow, offset);
+            stroke_path(&mut pixmap, &path, &shadow, outline_width, offset);
+            fill_path(&mut pixmap, &path, &fill, Transform::identity());
+            stroke_path(
+                &mut pixmap,
+                &path,
+                &outline,
+                line * 0.9,
+                Transform::identity(),
+            );
+            let glint = line_path(&[(4.2, 5.7), (4.2, 14.2)], scale).unwrap();
+            stroke_path(
+                &mut pixmap,
+                &glint,
+                &highlight,
+                line * 0.52,
+                Transform::identity(),
+            );
+            if shape != CursorShape::Arrow {
+                draw_arrow_badge(&mut pixmap, shape, scale, &shadow, &outline, &fill);
             }
-            // Small glass highlight along the leading edge.
-            let glint = line_path(&[(3.4, 4.0), (3.4, 15.0)], scale);
-            if let Some(path) = glint {
-                stroke_path(
+        }
+        CursorShape::ZoomIn | CursorShape::ZoomOut => {
+            let lens = circle(9.5, 9.5, 6.2, scale);
+            let handle = line_path(&[(14.0, 14.0), (20.0, 20.0)], scale);
+            let mut sign = PathBuilder::new();
+            sign.move_to(6.8 * scale, 9.5 * scale);
+            sign.line_to(12.2 * scale, 9.5 * scale);
+            if shape == CursorShape::ZoomIn {
+                sign.move_to(9.5 * scale, 6.8 * scale);
+                sign.line_to(9.5 * scale, 12.2 * scale);
+            }
+            for path in [handle, Some(lens), sign.finish()] {
+                stroke_layered(
                     &mut pixmap,
-                    &path,
-                    &highlight,
-                    line * 0.55,
-                    Transform::identity(),
+                    path.as_ref(),
+                    &shadow,
+                    &outline,
+                    &fill,
+                    shadow_width,
+                    outline_width,
+                    line,
                 );
             }
         }
@@ -725,6 +754,67 @@ fn circle(cx: f32, cy: f32, radius: f32, scale: f32) -> Path {
     builder.finish().expect("valid circle path")
 }
 
+fn arrow_path(s: f32) -> Path {
+    let mut path = PathBuilder::new();
+    path.move_to(2.3 * s, 2.3 * s);
+    path.quad_to(2.7 * s, 1.9 * s, 3.4 * s, 2.5 * s);
+    path.line_to(16.0 * s, 12.5 * s);
+    path.quad_to(17.4 * s, 13.8 * s, 15.6 * s, 14.2 * s);
+    path.line_to(10.6 * s, 15.0 * s);
+    path.line_to(12.4 * s, 19.8 * s);
+    path.quad_to(12.7 * s, 20.8 * s, 11.8 * s, 21.2 * s);
+    path.line_to(10.4 * s, 21.7 * s);
+    path.quad_to(9.5 * s, 22.0 * s, 9.1 * s, 21.1 * s);
+    path.line_to(7.2 * s, 16.2 * s);
+    path.line_to(3.7 * s, 19.0 * s);
+    path.quad_to(2.2 * s, 20.0 * s, 2.2 * s, 18.4 * s);
+    path.line_to(2.2 * s, 3.2 * s);
+    path.close();
+    path.finish().expect("valid cursor outline")
+}
+
+fn draw_arrow_badge(
+    pixmap: &mut SkPixmap,
+    shape: CursorShape,
+    s: f32,
+    shadow: &Paint<'_>,
+    outline: &Paint<'_>,
+    fill: &Paint<'_>,
+) {
+    let disc = circle(17.8, 17.8, 4.4, s);
+    fill_path(pixmap, &disc, shadow, Transform::identity());
+    stroke_path(pixmap, &disc, outline, s, Transform::identity());
+    let lines: &[&[(f32, f32)]] = match shape {
+        CursorShape::ContextMenu => &[
+            &[(15.6, 16.2), (20.0, 16.2)],
+            &[(15.6, 18.0), (20.0, 18.0)],
+            &[(15.6, 19.8), (18.2, 19.8)],
+        ],
+        CursorShape::Help => &[
+            &[
+                (16.0, 16.2),
+                (17.1, 15.6),
+                (18.9, 15.6),
+                (19.4, 16.5),
+                (17.8, 18.3),
+            ],
+            &[(17.8, 20.0), (17.8, 20.1)],
+        ],
+        CursorShape::Progress => &[&[(17.8, 15.8), (17.8, 17.8), (19.5, 18.6)]],
+        CursorShape::Alias => &[
+            &[(15.5, 20.0), (15.5, 17.4), (20.0, 17.4)],
+            &[(18.3, 15.8), (20.0, 17.4), (18.3, 19.0)],
+        ],
+        CursorShape::Copy => &[&[(15.5, 17.8), (20.1, 17.8)], &[(17.8, 15.5), (17.8, 20.1)]],
+        _ => return,
+    };
+    for vertices in lines {
+        if let Some(line) = line_path(vertices, s) {
+            stroke_path(pixmap, &line, fill, 0.95 * s, Transform::identity());
+        }
+    }
+}
+
 fn pointer_path(scale: f32) -> Path {
     let s = scale;
     let mut builder = PathBuilder::new();
@@ -899,6 +989,7 @@ mod tests {
             outline: [34, 211, 238],
             fill: [248, 250, 252],
             shadow: [2, 6, 23],
+            highlight: [171, 234, 249],
         };
         let (data, hot_x, hot_y) = render_shape_pixels(CursorShape::Arrow, 32, &palette);
         assert!(hot_x > 0 && hot_y > 0);
@@ -919,6 +1010,43 @@ mod tests {
         }
         assert!(found_outline, "the neon outline must be present");
         assert!(found_fill, "the cursor body must be present");
+    }
+
+    #[test]
+    fn built_in_cursor_retains_logical_size_and_hotspot_on_scaled_outputs() {
+        let cursors = CursorThemeImages::load(&Config::default());
+        let (normal, x, y) = cursors.pixmap(1.0).unwrap();
+        for scale in [1.25, 1.5, 2.0, 4.0] {
+            let (scaled, scaled_x, scaled_y) = cursors.pixmap(scale).unwrap();
+            assert_eq!(scaled.size, normal.size);
+            assert_eq!((scaled_x, scaled_y), (x, y));
+        }
+    }
+
+    #[test]
+    fn cursor_actions_have_distinct_images() {
+        let mut rendered = Vec::new();
+        let palette = CursorPalette::from_config(&Config::default());
+        for icon in [
+            CursorIcon::Default,
+            CursorIcon::Pointer,
+            CursorIcon::Help,
+            CursorIcon::ContextMenu,
+            CursorIcon::Copy,
+            CursorIcon::Alias,
+            CursorIcon::Progress,
+            CursorIcon::Wait,
+            CursorIcon::ZoomIn,
+            CursorIcon::ZoomOut,
+        ] {
+            let (pixels, x, y) = render_shape_pixels(CursorShape::from_icon(icon), 24, &palette);
+            assert!(x > 0 && y > 0 && x < 24 && y < 24);
+            assert!(
+                !rendered.contains(&pixels),
+                "{icon:?} shares another action's image"
+            );
+            rendered.push(pixels);
+        }
     }
 
     #[test]

@@ -25,6 +25,7 @@ pub struct GreeterLayout {
     pub card: Rect,
     pub header: Rect,
     pub accounts: Rect,
+    pub password: Rect,
     pub status: Rect,
     pub action: Rect,
 }
@@ -55,6 +56,7 @@ impl GreeterLayout {
         let accounts_y = card.y + header_height;
         let action_y = card.y + card.height.saturating_sub(action_height + 20);
         let status_y = action_y.saturating_sub(status_height + 12);
+        let password_y = status_y.saturating_sub(60).max(accounts_y.min(status_y));
 
         Self {
             card,
@@ -68,7 +70,13 @@ impl GreeterLayout {
                 x: inner_x,
                 y: accounts_y,
                 width: inner_width,
-                height: status_y.saturating_sub(accounts_y).saturating_sub(12),
+                height: password_y.saturating_sub(accounts_y).saturating_sub(12),
+            },
+            password: Rect {
+                x: inner_x,
+                y: password_y,
+                width: inner_width,
+                height: status_y.saturating_sub(password_y).saturating_sub(12),
             },
             status: Rect {
                 x: inner_x,
@@ -178,6 +186,7 @@ pub struct GreeterPalette {
     pub text_primary: Color,
     pub text_muted: Color,
     pub accent: Color,
+    pub text_on_accent: Color,
     pub success: Color,
     pub warning: Color,
     pub danger: Color,
@@ -193,6 +202,7 @@ impl Default for GreeterPalette {
             text_primary: Color(244, 247, 255, 255),
             text_muted: Color(158, 170, 192, 255),
             accent: Color(91, 156, 255, 255),
+            text_on_accent: Color(12, 15, 24, 255),
             success: Color(82, 196, 138, 255),
             warning: Color(245, 190, 82, 255),
             danger: Color(245, 104, 112, 255),
@@ -346,7 +356,11 @@ pub fn primary_button(
         focused: model.focus() == Some(crate::GreeterFocus::Submit)
             && state != PrimaryButtonState::Busy,
         background,
-        foreground: palette.text_primary,
+        foreground: if state == PrimaryButtonState::Enabled {
+            palette.text_on_accent
+        } else {
+            palette.text_primary
+        },
     }
 }
 

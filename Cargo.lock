@@ -313,10 +313,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bubble-greeter"
+version = "0.1.0"
+
+[[package]]
 name = "bubble-ipc"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "tempfile",
@@ -351,12 +356,14 @@ name = "bubblewm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bubble-greeter",
  "bubble-ipc",
  "bubble-theme-engine",
  "fontdue",
  "image",
  "libc",
  "serde",
+ "serde_json",
  "smithay",
  "smithay-drm-extras",
  "tempfile",
@@ -366,6 +373,7 @@ dependencies = [
  "tracing-subscriber",
  "xcursor",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]
@@ -3320,6 +3328,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zlib-rs"

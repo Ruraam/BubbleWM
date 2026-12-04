@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    instances=$(systemctl list-units --all --plain --no-legend 'bubblewm-session@*.service' |
+        awk '$1 ~ /^bubblewm-session@[0-9]+\.service$/ {print $1}')
+    if [ -n "$instances" ]; then
+        # Stop graphical sessions before removing their workers and PAM profiles.
+        systemctl stop $instances
+    fi
+    enabled=$(systemctl list-unit-files --no-legend 'bubblewm-session@*.service' |
+        awk '$1 ~ /^bubblewm-session@[0-9]+\.service$/ && $2 ~ /^enabled/ {print $1}')
+    if [ -n "$enabled" ]; then
+        systemctl disable $enabled
+    fi
+fi

@@ -17,7 +17,7 @@ use tiny_skia::{
 use crate::{
     config::Config,
     render::{Pixmap as CompositorPixmap, parse_color},
-    theme::ThemeDocument,
+    theme::{ThemeDocument, glass_colors},
 };
 
 const EMBEDDED_BODY: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
@@ -109,15 +109,13 @@ pub const WHITE: UiColor = UiColor::rgba(255, 255, 255, 255);
 /// `effects.glass_tint` overrides BubbleThemeEngine's `glass_tint` role so
 /// users can color every glass surface live, without restarting the compositor.
 pub fn glass_tint(config: &Config, theme: Option<&ThemeDocument>, alpha: f32) -> UiColor {
-    let alpha = alpha.clamp(0.0, 1.0);
-    if !config.effects.glass_tint.trim().is_empty() {
-        return UiColor::from_css(&config.effects.glass_tint, alpha);
-    }
-    if let Some(theme) = theme {
-        let color = theme.colors.glass_tint;
-        return UiColor::rgba(color.r, color.g, color.b, (alpha * 255.0).round() as u8);
-    }
-    UiColor::from_css(&config.theme.background, alpha)
+    let color = glass_colors(config, theme).tint;
+    UiColor::rgba(
+        color.r,
+        color.g,
+        color.b,
+        (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
 }
 
 /// A downscaled, strongly blurred copy of the wallpaper.
@@ -781,6 +779,10 @@ impl Canvas {
     pub fn into_pixmap(self, location: (i32, i32)) -> CompositorPixmap {
         let size = Size::from((self.width(), self.height()));
         CompositorPixmap::from_rgba(self.pixmap.data(), location.into(), size)
+    }
+
+    pub fn encode_png(&self) -> anyhow::Result<Vec<u8>> {
+        Ok(self.pixmap.encode_png()?)
     }
 
     fn blend_glyph(

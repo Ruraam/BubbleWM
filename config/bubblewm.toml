@@ -5,11 +5,24 @@
 backend = "winit"
 layout = "floating"
 
+# Example for DRM, with a 1920-pixel-wide left monitor at 100%.
+# [displays]
+# primary = "DP-1"
+#
+# [displays.outputs.DP-1]
+# position = [0, 0]
+# scale = 1.0
+#
+# [displays.outputs.HDMI-A-1]
+# position = [1920, 0]
+# scale = 1.5
+
 [effects]
 enabled = true
 profile = "advanced"
 blur = true
 transparency = true
+glass_brightness = 0.40
 shadows = true
 wobbly = true
 workspace_cube = true

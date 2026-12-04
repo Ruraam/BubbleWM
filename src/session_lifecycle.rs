@@ -1,35 +1,25 @@
 //! Testable orchestration for one privileged BubbleWM login session.
 //!
 //! This layer owns the ordering between worker metadata, trusted logind
-//! identity, explicit approval, worker/PAM completion and final scope cleanup.
+//! identity, guardian arming, approval, worker/PAM completion and scope cleanup.
 //! OS-facing operations are injected so the complete state machine can be
 //! tested without PAM, root privileges or a running systemd instance.
 
-use std::{io, process::ExitStatus, time::Duration};
+use std::{io, os::unix::process::ExitStatusExt, process::ExitStatus, time::Duration};
 
 use crate::{
     logind::ResolvedLogindSession,
     session_control::{SessionReady, SessionWorker, validate_session_ready_against},
+    session_guardian::GuardianCompletion,
 };
-
-const WORKER_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
-const WORKER_TERMINATION_GRACE: Duration = Duration::from_secs(1);
 
 /// The narrow worker interface required by the session supervisor.
 pub trait SessionWorkerLifecycle {
     fn id(&self) -> libc::pid_t;
     fn receive_session_ready(&mut self, timeout: Duration) -> io::Result<SessionReady>;
     fn approve_session(&mut self) -> io::Result<()>;
+    /// Wait for the approved session to finish while keeping its channel open.
     fn wait(&mut self) -> io::Result<ExitStatus>;
-
-    fn wait_with_timeout(
-        &mut self,
-        timeout: Duration,
-        termination_grace: Duration,
-    ) -> io::Result<(ExitStatus, bool)> {
-        let _ = (timeout, termination_grace);
-        self.wait().map(|status| (status, false))
-    }
 }
 
 impl SessionWorkerLifecycle for SessionWorker {
@@ -48,35 +38,31 @@ impl SessionWorkerLifecycle for SessionWorker {
     fn wait(&mut self) -> io::Result<ExitStatus> {
         SessionWorker::wait(self)
     }
-
-    fn wait_with_timeout(
-        &mut self,
-        timeout: Duration,
-        termination_grace: Duration,
-    ) -> io::Result<(ExitStatus, bool)> {
-        SessionWorker::wait_with_timeout(self, timeout, termination_grace)
-    }
 }
 
 /// Runs the privileged half of the worker/logind session lifecycle.
 ///
 /// The worker's metadata is treated as an untrusted claim. The resolver must
 /// obtain identity independently from logind using the worker PID. Approval
-/// is sent only after an exact identity match. The retained logind scope is
-/// stopped only after the worker exits and has completed PAM cleanup.
+/// is sent only after an exact identity match and a guardian acknowledgement.
+/// The guardian recovers a signaled worker's scope. For an ordinary exit, the
+/// supervisor stops the scope before reporting completion.
 ///
 /// On every early return the caller still owns the worker; dropping the real
 /// `SessionWorker` closes its private channel and performs bounded cleanup.
-pub fn supervise_session<W, Resolve, Stop>(
+pub fn supervise_session<W, Resolve, Arm, Complete, Stop>(
     worker: &mut W,
     metadata_timeout: Duration,
     scope_stop_timeout: Duration,
     resolve_session: Resolve,
+    arm_guardian: Arm,
     stop_scope: Stop,
 ) -> Result<i32, String>
 where
     W: SessionWorkerLifecycle,
     Resolve: FnOnce(u32) -> io::Result<ResolvedLogindSession>,
+    Arm: FnOnce(libc::pid_t, &ResolvedLogindSession) -> io::Result<Complete>,
+    Complete: FnOnce(GuardianCompletion) -> io::Result<()>,
     Stop: FnOnce(&str, Duration) -> io::Result<()>,
 {
     let ready = worker
@@ -95,13 +81,26 @@ where
     validate_session_ready_against(&ready, &trusted.identity)
         .map_err(|error| format!("identité de session refusée: {error}"))?;
 
+    let complete = arm_guardian(worker.id(), &trusted)
+        .map_err(|error| format!("impossible d'armer le guardian de session: {error}"))?;
+
     worker
         .approve_session()
         .map_err(|error| format!("impossible d'autoriser le démarrage de la session: {error}"))?;
 
-    let (status, worker_timed_out) = worker
-        .wait_with_timeout(WORKER_EXIT_TIMEOUT, WORKER_TERMINATION_GRACE)
+    // The worker treats a closed channel as supervisor failure. Keep it open
+    // throughout the desktop session, whose duration is controlled by the user.
+    let status = worker
+        .wait()
         .map_err(|error| format!("impossible d'attendre le nettoyage PAM du worker: {error}"))?;
+
+    if let Some(signal) = status.signal() {
+        eprintln!("bubblewm-session: le worker PAM a été arrêté par le signal {signal}");
+        complete(GuardianCompletion::WorkerCrashed).map_err(|error| {
+            format!("échec de la récupération après le crash du worker PAM: {error}")
+        })?;
+        return Ok(1);
+    }
 
     // The worker has now exited. Stop the trusted scope from outside it.
     stop_scope(&trusted.scope, scope_stop_timeout).map_err(|error| {
@@ -110,13 +109,8 @@ where
             trusted.scope
         )
     })?;
-
-    if worker_timed_out {
-        return Err(format!(
-            "le worker n'a pas terminé son nettoyage PAM dans le délai de {} secondes; arrêt forcé effectué",
-            WORKER_EXIT_TIMEOUT.as_secs()
-        ));
-    }
+    complete(GuardianCompletion::ScopeStopped)
+        .map_err(|error| format!("impossible de terminer le guardian de session: {error}"))?;
 
     Ok(status.code().unwrap_or(1))
 }
@@ -132,7 +126,6 @@ mod tests {
         ready: io::Result<SessionReady>,
         approval: io::Result<()>,
         exit_status: io::Result<ExitStatus>,
-        wait_timed_out: bool,
         pid: libc::pid_t,
     }
 
@@ -165,21 +158,6 @@ mod tests {
                 Err(io::Error::other("worker already waited")),
             )
         }
-
-        fn wait_with_timeout(
-            &mut self,
-            timeout: Duration,
-            termination_grace: Duration,
-        ) -> io::Result<(ExitStatus, bool)> {
-            assert_eq!(timeout, WORKER_EXIT_TIMEOUT);
-            assert_eq!(termination_grace, WORKER_TERMINATION_GRACE);
-            self.events.borrow_mut().push("wait");
-            std::mem::replace(
-                &mut self.exit_status,
-                Err(io::Error::other("worker already waited")),
-            )
-            .map(|status| (status, self.wait_timed_out))
-        }
     }
 
     fn sample_ready() -> SessionReady {
@@ -211,13 +189,12 @@ mod tests {
             ready: Ok(sample_ready()),
             approval: Ok(()),
             exit_status: Ok(ExitStatus::from_raw(0)),
-            wait_timed_out: false,
             pid: 4242,
         }
     }
 
     #[test]
-    fn successful_lifecycle_resolves_approves_waits_then_stops_scope() {
+    fn successful_lifecycle_arms_before_approval_and_disarms_after_scope_cleanup() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let mut worker = mock_worker(events.clone());
         let expected = trusted(&sample_ready());
@@ -231,6 +208,16 @@ mod tests {
                 events.borrow_mut().push("resolve");
                 Ok(expected)
             },
+            |pid, session| {
+                assert_eq!(pid, 4242);
+                assert_eq!(session.scope, "session-c7.scope");
+                events.borrow_mut().push("arm");
+                Ok(|completion| {
+                    assert_eq!(completion, GuardianCompletion::ScopeStopped);
+                    events.borrow_mut().push("complete");
+                    Ok(())
+                })
+            },
             |scope, timeout| {
                 assert_eq!(scope, "session-c7.scope");
                 assert_eq!(timeout, Duration::from_secs(15));
@@ -242,8 +229,40 @@ mod tests {
         assert_eq!(result.unwrap(), 0);
         assert_eq!(
             *events.borrow(),
-            ["metadata", "resolve", "approve", "wait", "stop_scope"]
+            [
+                "metadata",
+                "resolve",
+                "arm",
+                "approve",
+                "wait",
+                "stop_scope",
+                "complete"
+            ]
         );
+    }
+
+    #[test]
+    fn guardian_arm_failure_never_approves_the_worker() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut worker = mock_worker(events.clone());
+
+        let result = supervise_session(
+            &mut worker,
+            Duration::from_secs(10),
+            Duration::from_secs(15),
+            |_| Ok(trusted(&sample_ready())),
+            |_, _| -> io::Result<fn(GuardianCompletion) -> io::Result<()>> {
+                events.borrow_mut().push("arm");
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "guardian unavailable",
+                ))
+            },
+            |_, _| panic!("supervisor must not stop an unapproved session"),
+        );
+
+        assert!(result.unwrap_err().contains("guardian"));
+        assert_eq!(*events.borrow(), ["metadata", "arm"]);
     }
 
     #[test]
@@ -263,6 +282,7 @@ mod tests {
                 events.borrow_mut().push("resolve");
                 Ok(trusted(&sample_ready()))
             },
+            |_, _| Ok(|_| Ok(())),
             |_, _| {
                 events.borrow_mut().push("stop_scope");
                 Ok(())
@@ -287,6 +307,7 @@ mod tests {
                 events.borrow_mut().push("resolve");
                 Err(io::Error::new(io::ErrorKind::NotFound, "no logind session"))
             },
+            |_, _| Ok(|_| Ok(())),
             |_, _| {
                 events.borrow_mut().push("stop_scope");
                 Ok(())
@@ -312,6 +333,7 @@ mod tests {
                 events.borrow_mut().push("resolve");
                 Ok(identity)
             },
+            |_, _| Ok(|_| Ok(())),
             |_, _| {
                 events.borrow_mut().push("stop_scope");
                 Ok(())
@@ -339,6 +361,7 @@ mod tests {
                 events.borrow_mut().push("resolve");
                 Ok(trusted(&sample_ready()))
             },
+            |_, _| Ok(|_| Ok(())),
             |_, _| {
                 events.borrow_mut().push("stop_scope");
                 Ok(())
@@ -363,6 +386,7 @@ mod tests {
                 events.borrow_mut().push("resolve");
                 Ok(trusted(&sample_ready()))
             },
+            |_, _| Ok(|_| Ok(())),
             |scope, _| {
                 assert_eq!(scope, "session-c7.scope");
                 events.borrow_mut().push("stop_scope");
@@ -390,6 +414,7 @@ mod tests {
                 events.borrow_mut().push("resolve");
                 Ok(trusted(&sample_ready()))
             },
+            |_, _| Ok(|_| Ok(())),
             |_, _| {
                 events.borrow_mut().push("stop_scope");
                 Err(io::Error::new(
@@ -420,6 +445,7 @@ mod tests {
                 events.borrow_mut().push("resolve");
                 Ok(trusted(&sample_ready()))
             },
+            |_, _| Ok(|_| Ok(())),
             |_, _| {
                 events.borrow_mut().push("stop_scope");
                 Ok(())
@@ -444,6 +470,7 @@ mod tests {
                 events.borrow_mut().push("resolve");
                 Ok(trusted(&sample_ready()))
             },
+            |_, _| Ok(|_| Ok(())),
             |_, _| {
                 events.borrow_mut().push("stop_scope");
                 Ok(())
@@ -455,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn signaled_worker_exit_maps_to_failure_status_after_scope_cleanup() {
+    fn signaled_worker_exit_hands_scope_cleanup_to_guardian() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let mut worker = mock_worker(events.clone());
         worker.exit_status = Ok(ExitStatus::from_raw(libc::SIGTERM));
@@ -468,45 +495,26 @@ mod tests {
                 events.borrow_mut().push("resolve");
                 Ok(trusted(&sample_ready()))
             },
-            |scope, _| {
-                assert_eq!(scope, "session-c7.scope");
-                events.borrow_mut().push("stop_scope");
-                Ok(())
+            |_, _| {
+                Ok(|completion| {
+                    assert_eq!(completion, GuardianCompletion::WorkerCrashed);
+                    events.borrow_mut().push("guardian_recovery");
+                    Ok(())
+                })
             },
+            |_, _| panic!("the guardian must stop the scope after a worker crash"),
         );
 
         assert_eq!(result.unwrap(), 1);
         assert_eq!(
             *events.borrow(),
-            ["metadata", "resolve", "approve", "wait", "stop_scope"]
-        );
-    }
-
-    #[test]
-    fn worker_timeout_still_stops_scope_before_reporting_forced_termination() {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let mut worker = mock_worker(events.clone());
-        worker.wait_timed_out = true;
-
-        let result = supervise_session(
-            &mut worker,
-            Duration::from_secs(10),
-            Duration::from_secs(15),
-            |_| {
-                events.borrow_mut().push("resolve");
-                Ok(trusted(&sample_ready()))
-            },
-            |scope, _| {
-                assert_eq!(scope, "session-c7.scope");
-                events.borrow_mut().push("stop_scope");
-                Ok(())
-            },
-        );
-
-        assert!(result.unwrap_err().contains("nettoyage PAM"));
-        assert_eq!(
-            *events.borrow(),
-            ["metadata", "resolve", "approve", "wait", "stop_scope"]
+            [
+                "metadata",
+                "resolve",
+                "approve",
+                "wait",
+                "guardian_recovery"
+            ]
         );
     }
 
@@ -524,6 +532,7 @@ mod tests {
                 events.borrow_mut().push("resolve");
                 Ok(trusted(&sample_ready()))
             },
+            |_, _| Ok(|_| Ok(())),
             |_, _| {
                 events.borrow_mut().push("stop_scope");
                 Ok(())

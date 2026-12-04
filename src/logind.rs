@@ -96,8 +96,9 @@ pub fn resolve_session_for_pid(pid: u32) -> io::Result<ResolvedLogindSession> {
 /// Stops the logind session scope from the privileged supervisor.
 ///
 /// The scope name must come from `resolve_session_for_pid`, never from the
-/// worker protocol or user input. The worker must already have exited so PAM
-/// can close its session before systemd terminates remaining descendants.
+/// worker protocol or user input. The worker normally exits first so PAM
+/// can close its session. In recovery, the guardian may force the worker to
+/// exit after the grace period before stopping the scope.
 ///
 /// systemctl is used as a short-lived D-Bus client because zbus 4.4 has no
 /// method-call timeout API. Each client process is polled and killed on

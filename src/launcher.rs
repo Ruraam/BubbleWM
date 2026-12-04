@@ -15,6 +15,7 @@ use tracing::{info, warn};
 
 use crate::{
     config::Config,
+    icons::{Glyph, IconPalette},
     theme::{Rgb, ThemeDocument},
     ui::{Canvas, Fonts, GlassBackdrop, GlassRegion, TRANSPARENT, UiColor, glass_tint},
 };
@@ -261,7 +262,7 @@ impl Launcher {
         } else {
             0.72
         };
-        let (search_tint, border, text, muted, accent, highlight, selected_fill, selected_text) =
+        let (search_tint, border, text, muted, accent, highlight, selected_fill) =
             if let Some(theme) = theme {
                 let colors = &theme.colors;
                 (
@@ -275,7 +276,6 @@ impl Launcher {
                     rgba(colors.primary, 255),
                     rgba(colors.glass_highlight, 24),
                     rgba(colors.primary_container, 205),
-                    rgba(colors.on_primary_container, 255),
                 )
             } else {
                 (
@@ -286,7 +286,6 @@ impl Launcher {
                     UiColor::from_css(&config.theme.accent, 1.0),
                     UiColor::from_css(&config.theme.foreground, 0.10),
                     UiColor::from_css(&config.theme.accent, 0.24),
-                    UiColor::from_css(&config.theme.background, 1.0),
                 )
             };
 
@@ -384,6 +383,7 @@ impl Launcher {
             );
         }
 
+        let icon_palette = IconPalette::for_shell(config, theme);
         let list_top = SEARCH_HEIGHT + PADDING;
         let max_rows = config.launcher.max_results;
         for (row, entry) in results.iter().take(max_rows).enumerate() {
@@ -411,38 +411,12 @@ impl Launcher {
                 }
                 canvas.fill_round_rect(PADDING + 1, row_y + 10, 3, ITEM_HEIGHT - 20, 2, accent);
             }
-            let badge = entry
-                .name
-                .chars()
-                .next()
-                .map(|character| character.to_uppercase().to_string())
-                .unwrap_or_else(|| "?".into());
-            let badge_color = if row == self.selected {
-                accent.with_alpha(225)
-            } else {
-                accent.with_alpha(120)
-            };
-            canvas.fill_round_rect_gradient(
-                22,
-                row_y + 10,
-                28,
-                28,
-                9,
-                badge_color,
-                accent.with_alpha(if row == self.selected { 150 } else { 70 }),
-            );
-            canvas.text_center(
-                fonts,
-                &badge,
+            icon_palette.draw_badge(
+                &mut canvas,
+                Glyph::application(&entry.icon, &entry.categories, entry.terminal),
                 36,
-                row_y + 15,
-                14.0,
-                if row == self.selected {
-                    selected_text
-                } else {
-                    UiColor::from_css(&config.theme.background, 1.0)
-                },
-                true,
+                row_y + 24,
+                28,
             );
             let name = canvas.ellipsize(fonts, &entry.name, 15.0, width - 130);
             canvas.text(fonts, &name, 62, row_y + 8, 15.0, text, false);

@@ -2,7 +2,7 @@
 
 A native, lightweight and customizable Wayland desktop for BubbleOS, written in Rust and built on Smithay. Its target role includes the Wayland login and session lifecycle currently handled by display managers such as greetd or LightDM.
 
-> **Status:** early development. BubbleWM has a nested Winit compositor and an initial native DRM/KMS backend for one primary GPU and one connected output, using libseat, GBM/EGL and libinput. It also has core Wayland globals, tracked xdg-toplevel lifecycle, pointer routing, interactive move/resize, maximize/restore, minimize/restore, transient stacking, XDG popup management and prototype server-side decorations. The built-in PAM lock screen locks an already-running user session. The root-only `bubblewm-session` supervisor and dedicated PAM worker are implemented: the supervisor passes the password pipe to the worker, validates worker session metadata against logind, waits for PAM cleanup and stops the retained systemd session scope. The private, versioned metadata-only control channel and worker lifecycle are covered by workspace tests. A distribution-neutral staged system-installation target now exists (see [packaging/README.md](packaging/README.md)); complete distribution packages, login greeter, PAM profile integration, greeter/VT handoff and real-systemd/PAM end-to-end validation are not implemented yet. The native backend still needs broader hardware validation, multi-output and hotplug support. BubbleWM is not yet a complete or daily-usable desktop environment.
+> **Status:** early development. BubbleWM has a nested Winit backend and an initial native DRM/KMS backend for one GPU and one output. On Debian with systemd-logind, an optional systemd service starts BubbleSession's login screen at boot. BubbleSession starts BubbleWM as the authenticated user and returns to the screen after logout. See [the VM setup](packaging/README.md#run-the-graphical-login-in-a-debian-vm). Production packaging, crash recovery and broader hardware validation remain open.
 
 ## Project principles
 
@@ -17,7 +17,7 @@ A native, lightweight and customizable Wayland desktop for BubbleOS, written in 
 ## Workspace
 
 - **bubblewm:** Smithay compositor, configuration, login/session primitives and application lifecycle.
-- **bubblewm-session:** root-only session supervisor and dedicated PAM worker; greeter integration and production packaging remain planned.
+- **bubblewm-session:** root-only session supervisor, dedicated PAM worker, and unprivileged BubbleGreeter.
 - **bubblepanel:** independent Wayland panel client using Smithay Client Toolkit.
 - **bubble-ipc:** shared, versioned local-control protocol and Linux Unix-socket transport.
 - **bubble-theme-engine:** vendored BubbleOS wallpaper palette generator used by BubbleWM and companion clients.
@@ -57,7 +57,7 @@ The Winit backend uses the host session's EGL/OpenGL environment. The native DRM
 - XDG popups are tracked and rendered with their owning toplevel. Popup placement is constrained to the output, reposition requests are handled, and protocol popup grabs route keyboard and pointer focus through Smithay's popup-grab helpers.
 - XDG minimize requests unmap the window and its transient descendants. `Super+H` minimizes the focused window and `Super+Tab` restores the most recently minimized window family.
 - `Super+Q` and the server-side titlebar close control send the standard XDG close event to the client; BubbleWM does not forcibly terminate the application.
-- BubbleWM advertises XDG minimize/maximize capabilities only. Fullscreen and compositor window-menu capabilities remain unadvertised.
+- XDG fullscreen requests, such as F11 in a Wayland browser, fill the output and hide the window frame and panels. Leaving fullscreen restores the previous window size and position.
 - Clients negotiating XDG server-side decorations receive a prototype 32-pixel titlebar with close, maximize/restore and minimize controls. Client-side decoration requests are respected. The titlebar can also initiate an interactive move.
 - Window geometry is refreshed after root-surface and subsurface commits.
 - Frame pacing is throttled to approximately 60 updates per second in the nested development loop.
@@ -71,7 +71,7 @@ The Winit backend uses the host session's EGL/OpenGL environment. The native DRM
 - Polished decorations: the current server-side titlebar uses BubbleThemeEngine surfaces but remains a prototype with colored controls and no title text, icons or full accessibility behavior.
 - Tiling layout policy and workspace-specific layout behavior.
 - Output-management protocols, multiple outputs and connector hotplug.
-- A login greeter and complete production login integration. The current `bubblewm-session` supervisor and `bubblewm-session-worker` implement the root/worker split, private control socket, bounded password-pipe handoff, PAM session setup/cleanup, logind identity verification and systemd scope-stop orchestration. They are not yet installed or invoked by a greeter; the PAM profile, greeter/VT handoff, greeter recovery and shutdown/reboot handling remain future work. Automated workspace tests do not replace end-to-end validation against a real systemd/logind/PAM environment. BubbleWM does not replace greetd or LightDM today.
+- Production login service installation, supervisor crash recovery, user switching and shutdown/reboot integration.
 - Richer BubblePanel task-list presentation, Bluetooth and battery modules.
 
 ## BubblePanel prototype

@@ -7,17 +7,159 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     env, fs,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
 /// Directory used when no user configuration exists yet.
 pub const SYSTEM_CONFIG: &str = "/etc/bubblewm/config.toml";
+pub const SESSION_CONFIG: &str = "/etc/bubblewm/session.toml";
+pub const SESSION_CONFIG_ENV: &str = "BUBBLEWM_SESSION_CONFIG";
+
+/// The compositor and its configuration clients use the same file selection
+/// and merge rules. The session file is read as the logged-in user.
+pub struct ConfigFiles {
+    local: PathBuf,
+    session: Option<PathBuf>,
+}
+
+impl ConfigFiles {
+    pub fn for_current_compositor() -> Self {
+        let managed = env::args_os().any(|argument| argument == "--managed-session");
+        let path = env::args_os()
+            .skip(1)
+            .find(|argument| !argument.as_encoded_bytes().starts_with(b"--"))
+            .map(PathBuf::from);
+        Self::compositor(path, managed)
+    }
+
+    pub fn compositor(path: Option<PathBuf>, managed: bool) -> Self {
+        if managed {
+            return Self {
+                local: Config::user_path().unwrap_or_else(|| PathBuf::from(SYSTEM_CONFIG)),
+                session: Some(path.unwrap_or_else(|| PathBuf::from(SESSION_CONFIG))),
+            };
+        }
+        Self {
+            local: path.unwrap_or_else(Config::default_path),
+            session: None,
+        }
+    }
+
+    pub fn client(path: Option<PathBuf>) -> Self {
+        match path {
+            Some(path) => Self::compositor(Some(path), false),
+            None => {
+                let session = env::var_os(SESSION_CONFIG_ENV).map(PathBuf::from);
+                let managed = session.is_some();
+                Self::compositor(session, managed)
+            }
+        }
+    }
+
+    pub fn session_path(&self) -> Option<&Path> {
+        self.session.as_deref()
+    }
+
+    pub fn local_path(&self) -> &Path {
+        &self.local
+    }
+
+    pub fn load_at_startup(&self) -> Result<Config> {
+        match self.session_path() {
+            Some(path) => {
+                let system = Config::load(Some(path))?;
+                let preferences = self
+                    .local_values()
+                    .and_then(|local| merge_preferences(&system, local));
+                Ok(preferences.unwrap_or_else(|error| {
+                    tracing::warn!(%error, path = %self.local.display(), "ignoring invalid user preferences at login");
+                    system
+                }))
+            }
+            None => self.load(),
+        }
+    }
+
+    pub fn load(&self) -> Result<Config> {
+        self.effective(self.local_values()?)
+    }
+
+    pub fn local_values(&self) -> Result<toml::Value> {
+        match fs::read_to_string(&self.local) {
+            Ok(contents) => toml::from_str(&contents)
+                .with_context(|| format!("invalid TOML configuration: {}", self.local.display())),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if self.session.is_some() {
+                    Ok(toml::Value::Table(Default::default()))
+                } else {
+                    Ok(toml::Value::try_from(Config::default())?)
+                }
+            }
+            Err(error) => Err(error)
+                .with_context(|| format!("cannot read configuration: {}", self.local.display())),
+        }
+    }
+
+    pub fn effective(&self, local: toml::Value) -> Result<Config> {
+        match self.session_path() {
+            Some(path) => merge_preferences(&Config::load(Some(path))?, local),
+            None => decode_config(local),
+        }
+    }
+
+    pub fn save_values(&self, local: toml::Value) -> Result<()> {
+        let effective = self.effective(local.clone())?;
+        if self.session.is_some() {
+            write_config(&self.local, &toml::to_string_pretty(&local)?)
+        } else {
+            effective.save(Some(&self.local))
+        }
+    }
+}
+
+fn merge_preferences(system: &Config, mut local: toml::Value) -> Result<Config> {
+    // Older user configurations may contain these keys. Leave the values
+    // chosen by the administrator in effect in a managed session.
+    for (section, key) in [("core", "backend"), ("lock", "pam_service")] {
+        if let Some(table) = local.get_mut(section).and_then(toml::Value::as_table_mut) {
+            table.remove(key);
+        }
+    }
+    let mut effective = toml::Value::try_from(system)?;
+    merge_config_values(&mut effective, local);
+    decode_config(effective)
+}
+
+fn merge_config_values(base: &mut toml::Value, local: toml::Value) {
+    match (base, local) {
+        (toml::Value::Table(base), toml::Value::Table(local)) => {
+            for (key, value) in local {
+                match base.get_mut(&key) {
+                    Some(previous) => merge_config_values(previous, value),
+                    None => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+        }
+        (base, local) => *base = local,
+    }
+}
+
+fn decode_config(value: toml::Value) -> Result<Config> {
+    let config: Config = value.try_into().context("invalid configuration values")?;
+    config.validate()?;
+    Ok(config)
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub core: CoreConfig,
+    pub displays: DisplaysConfig,
     pub input: InputConfig,
     pub decoration: DecorationConfig,
     pub theme: ThemeConfig,
@@ -28,6 +170,31 @@ pub struct Config {
     pub idle: IdleConfig,
     pub lock: LockConfig,
     pub effects: EffectsConfig,
+}
+
+/// Startup configuration for the connected DRM outputs.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DisplaysConfig {
+    pub primary: Option<String>,
+    pub outputs: BTreeMap<String, DisplayConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DisplayConfig {
+    /// Logical position of the top left corner. Unspecified outputs are arranged horizontally.
+    pub position: Option<[i32; 2]>,
+    pub scale: f64,
+}
+
+impl Default for DisplayConfig {
+    fn default() -> Self {
+        Self {
+            position: None,
+            scale: 1.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -151,6 +318,7 @@ pub struct BarConfig {
     pub margin: i32,
     pub show_logo: bool,
     pub show_wifi: bool,
+    pub show_bluetooth: bool,
     pub show_workspaces: bool,
     pub show_title: bool,
     pub show_clock: bool,
@@ -210,6 +378,8 @@ pub struct EffectsConfig {
     pub blur_strength: f32,
     /// Optional glass tint. Empty means the BubbleColor surface role.
     pub glass_tint: String,
+    /// Amount of the BubbleColor highlight mixed into shared glass surfaces.
+    pub glass_brightness: f32,
     /// Opacity of the bar capsules.
     pub bar_opacity: f32,
     /// Opacity of taskbar and desktop popup menus.
@@ -226,6 +396,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             core: CoreConfig::default(),
+            displays: DisplaysConfig::default(),
             input: InputConfig::default(),
             decoration: DecorationConfig::default(),
             theme: ThemeConfig::default(),
@@ -360,6 +531,7 @@ impl Default for BarConfig {
             margin: 8,
             show_logo: true,
             show_wifi: true,
+            show_bluetooth: true,
             show_workspaces: true,
             show_title: true,
             show_clock: true,
@@ -413,6 +585,7 @@ impl Default for EffectsConfig {
             workspace_effect: "slide".into(),
             blur_strength: 3.0,
             glass_tint: String::new(),
+            glass_brightness: 0.40,
             bar_opacity: 0.44,
             menu_opacity: 0.62,
             launcher_opacity: 0.60,
@@ -430,6 +603,25 @@ impl Config {
             &["auto", "winit", "drm"],
         )?;
         ensure_one_of("core.layout", &self.core.layout, &["floating", "tiling"])?;
+        if self
+            .displays
+            .primary
+            .as_ref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            bail!("displays.primary must name a connector");
+        }
+        for (name, output) in &self.displays.outputs {
+            if name.trim().is_empty() || !(1.0..=4.0).contains(&output.scale) {
+                bail!("displays.outputs.{name}.scale must be between 1.0 and 4.0");
+            }
+            if output
+                .position
+                .is_some_and(|point| point.iter().any(|axis| !(-32768..=32768).contains(axis)))
+            {
+                bail!("displays.outputs.{name}.position is outside the supported coordinate range");
+            }
+        }
         ensure_one_of(
             "core.focus_policy",
             &self.core.focus_policy,
@@ -574,6 +766,7 @@ impl Config {
             validate_color("effects.glass_tint", &self.effects.glass_tint)?;
         }
         for (name, value) in [
+            ("effects.glass_brightness", self.effects.glass_brightness),
             ("effects.bar_opacity", self.effects.bar_opacity),
             ("effects.menu_opacity", self.effects.menu_opacity),
             ("effects.launcher_opacity", self.effects.launcher_opacity),
@@ -595,11 +788,15 @@ impl Config {
         if let Some(runtime) = env::var_os("BUBBLEWM_CONFIG") {
             return PathBuf::from(runtime);
         }
+        Self::user_path().unwrap_or_else(|| PathBuf::from(SYSTEM_CONFIG))
+    }
+
+    fn user_path() -> Option<PathBuf> {
         let base = env::var_os("XDG_CONFIG_HOME")
+            .filter(|path| Path::new(path).is_absolute())
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
         base.map(|base| base.join("bubblewm/config.toml"))
-            .unwrap_or_else(|| PathBuf::from(SYSTEM_CONFIG))
     }
 
     /// Loads a configuration file. A missing user file falls back to defaults.
@@ -623,22 +820,32 @@ impl Config {
         let path = path
             .map(Path::to_path_buf)
             .unwrap_or_else(Self::default_path);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!(
-                    "cannot create configuration directory: {}",
-                    parent.display()
-                )
-            })?;
-        }
-        let rendered = toml::to_string_pretty(self).context("cannot serialize configuration")?;
-        let temporary = path.with_extension("toml.tmp");
-        fs::write(&temporary, rendered)
-            .with_context(|| format!("cannot write configuration: {}", temporary.display()))?;
-        fs::rename(&temporary, &path)
-            .with_context(|| format!("cannot install configuration: {}", path.display()))?;
-        Ok(())
+        write_config(&path, &toml::to_string_pretty(self)?)
     }
+}
+
+fn write_config(path: &Path, contents: &str) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).with_context(|| {
+        format!(
+            "cannot create configuration directory: {}",
+            parent.display()
+        )
+    })?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    if let Ok(metadata) = fs::metadata(path) {
+        temporary
+            .as_file()
+            .set_permissions(metadata.permissions())?;
+    }
+    temporary.write_all(contents.as_bytes())?;
+    temporary
+        .persist(path)
+        .with_context(|| format!("cannot install configuration: {}", path.display()))?;
+    Ok(())
 }
 
 fn ensure_one_of(name: &str, value: &str, choices: &[&str]) -> Result<()> {
@@ -665,6 +872,48 @@ fn validate_color(name: &str, value: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_preferences_inherit_the_system_and_keep_session_policy() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let system = directory.path().join("session.toml");
+        let user = directory.path().join("user/config.toml");
+        fs::write(
+            &system,
+            "[core]\nbackend = 'drm'\nworkspaces = 6\nwindow_gap = 24\n[lock]\npam_service = 'site-lock'\n",
+        )?;
+        let files = ConfigFiles {
+            local: user.clone(),
+            session: Some(system.clone()),
+        };
+        files.save_values(toml::from_str(
+            "[core]\nworkspaces = 7\nbackend = 'winit'\n[lock]\npam_service = 'user-lock'\n",
+        )?)?;
+        let effective = files.load()?;
+        assert_eq!(effective.core.workspaces, 7);
+        assert_eq!(effective.core.window_gap, 24);
+        assert_eq!(effective.core.backend, "drm");
+        assert_eq!(effective.lock.pam_service, "site-lock");
+        assert!(!fs::read_to_string(user)?.contains("window_gap"));
+        assert!(fs::read_to_string(system)?.contains("workspaces = 6"));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_managed_preferences_leave_login_available_but_reject_reload() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let system = directory.path().join("session.toml");
+        let user = directory.path().join("config.toml");
+        fs::write(&system, "[core]\nworkspaces = 6\n")?;
+        fs::write(&user, "[core]\nworkspaces = 99\n")?;
+        let files = ConfigFiles {
+            local: user,
+            session: Some(system),
+        };
+        assert_eq!(files.load_at_startup()?.core.workspaces, 6);
+        assert!(files.load().is_err());
+        Ok(())
+    }
 
     #[test]
     fn defaults_are_valid() {

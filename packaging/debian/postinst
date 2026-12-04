@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+if [ "$1" = configure ]; then
+    systemd-sysusers bubblewm.conf
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+    fi
+fi

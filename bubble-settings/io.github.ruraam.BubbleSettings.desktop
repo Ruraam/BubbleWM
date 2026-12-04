@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=BubbleSettings
+Comment=Configure BubbleWM appearance
+Comment[fr]=Régler l’apparence de BubbleWM
+Exec=bubble-settings
+Icon=preferences-desktop-appearance
+Terminal=false
+Categories=Settings;DesktopSettings;

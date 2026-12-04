@@ -13,6 +13,7 @@ use smithay::{
 
 use crate::{
     config::Config,
+    icons::{self, Glyph, IconPalette},
     render::Pixmap,
     status::{SavedConnection, SessionStatus, WifiNetwork},
     theme::ThemeDocument,
@@ -29,6 +30,12 @@ const RADIUS: i32 = 22;
 /// Opening animation duration, in seconds.
 const OPEN_DURATION: f32 = 0.22;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Connectivity {
+    Wifi,
+    Bluetooth,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuAction {
     None,
@@ -36,7 +43,9 @@ pub enum MenuAction {
     Terminal,
     Launcher,
     Settings,
+    Animations,
     Lock,
+    Logout,
     Reload,
     FocusWindow(u64),
     MinimizeWindow(u64),
@@ -58,6 +67,7 @@ pub enum Icon {
     Terminal,
     Search,
     Settings,
+    Animations,
     Lock,
     Reload,
     Window,
@@ -103,6 +113,11 @@ impl PopupItem {
         }
     }
 
+    fn available(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
     pub fn with_window_buttons(mut self, minimize: MenuAction, close: MenuAction) -> Self {
         self.minimize = Some(minimize);
         self.close = Some(close);
@@ -130,6 +145,7 @@ pub struct PopupMenu {
     separators: Vec<usize>,
     sections: Vec<(usize, String)>,
     opened_at: Option<Instant>,
+    connectivity: Option<Connectivity>,
 }
 
 impl PopupMenu {
@@ -147,6 +163,7 @@ impl PopupMenu {
             separators: Vec::new(),
             sections: Vec::new(),
             opened_at: None,
+            connectivity: None,
         }
     }
 
@@ -157,6 +174,7 @@ impl PopupMenu {
 
     pub fn desktop(x: i32, y: i32, output: Size<i32, Logical>) -> Self {
         let mut menu = Self::empty();
+        menu.width = 346;
         menu.items = vec![
             PopupItem::new(
                 "Terminal",
@@ -171,11 +189,12 @@ impl PopupMenu {
                 MenuAction::Launcher,
             ),
             PopupItem::new(
-                "Paramètres BubbleOS",
+                "Paramètres BubbleWM",
                 "",
                 Icon::Settings,
                 MenuAction::Settings,
             ),
+            PopupItem::new("Animations", "", Icon::Animations, MenuAction::Animations),
             PopupItem::new(
                 "Verrouiller la session",
                 "Super + L",
@@ -183,13 +202,19 @@ impl PopupMenu {
                 MenuAction::Lock,
             ),
             PopupItem::new(
-                "Recharger BubbleWM",
-                "SIGHUP",
+                "Recharger les réglages",
+                "",
                 Icon::Reload,
                 MenuAction::Reload,
             ),
+            PopupItem::new(
+                "Se déconnecter",
+                "Super + Maj + Échap",
+                Icon::Lock,
+                MenuAction::Logout,
+            ),
         ];
-        menu.separators = vec![2];
+        menu.separators = vec![3];
         menu.open(x, y, output);
         menu
     }
@@ -212,10 +237,16 @@ impl PopupMenu {
         menu
     }
 
-    pub fn network(x: i32, y: i32, output: Size<i32, Logical>, status: &SessionStatus) -> Self {
+    pub fn network(
+        x: i32,
+        y: i32,
+        output: Size<i32, Logical>,
+        status: &SessionStatus,
+        connectivity: Connectivity,
+    ) -> Self {
         let mut menu = Self::empty();
-        menu.width = 384;
-        menu.title = Some("Connectivité".into());
+        menu.width = 344;
+        menu.connectivity = Some(connectivity);
         let wifi_summary = if let Some(ssid) = &status.ssid {
             let signal = status
                 .signal
@@ -248,19 +279,51 @@ impl PopupMenu {
                 "Bluetooth · prêt".into()
             }
         };
-        menu.subtitle = Some(format!("{wifi_summary}   ·   {bluetooth_summary}"));
+        let wifi = connectivity == Connectivity::Wifi;
+        let (title, subtitle) = if wifi {
+            ("Wi-Fi", wifi_summary)
+        } else {
+            ("Bluetooth", bluetooth_summary)
+        };
+        menu.title = Some(title.into());
+        menu.subtitle = Some(subtitle);
 
-        menu.sections.push((0, "Wi-Fi".into()));
-        menu.items.push(PopupItem::new(
-            "Wi-Fi",
-            if status.wifi_enabled {
-                "activé"
-            } else {
-                "désactivé"
-            },
-            Icon::WifiToggle(status.wifi_enabled),
-            MenuAction::WifiToggle,
-        ));
+        if wifi {
+            menu.add_wifi_items(status);
+        } else {
+            menu.add_bluetooth_items(status);
+        }
+        menu.open(x, y, output);
+        menu
+    }
+
+    pub fn connectivity(&self) -> Option<Connectivity> {
+        self.visible.then_some(self.connectivity).flatten()
+    }
+
+    pub fn refresh_connectivity(&mut self, output: Size<i32, Logical>, status: &SessionStatus) {
+        if let Some(connectivity) = self.connectivity() {
+            let mut updated = Self::network(self.x, self.y, output, status, connectivity);
+            updated.opened_at = self.opened_at;
+            updated.selected = self.selected.min(updated.items.len().saturating_sub(1));
+            *self = updated;
+        }
+    }
+
+    fn add_wifi_items(&mut self, status: &SessionStatus) {
+        self.items.push(
+            PopupItem::new(
+                "Wi-Fi",
+                if status.wifi_enabled {
+                    "activé"
+                } else {
+                    "désactivé"
+                },
+                Icon::WifiToggle(status.wifi_enabled),
+                MenuAction::WifiToggle,
+            )
+            .available(status.network_manager),
+        );
 
         if status.network_manager && status.wifi_enabled {
             let mut networks = status.networks.clone();
@@ -299,7 +362,7 @@ impl PopupMenu {
                 } else {
                     MenuAction::WifiConnect(ssid.clone())
                 };
-                menu.items.push(PopupItem::new(
+                self.items.push(PopupItem::new(
                     ssid,
                     detail,
                     Icon::Wifi {
@@ -317,7 +380,7 @@ impl PopupMenu {
                     continue;
                 }
                 profiles += 1;
-                menu.items.push(PopupItem::new(
+                self.items.push(PopupItem::new(
                     name.clone(),
                     "profil enregistré".to_owned(),
                     Icon::Window,
@@ -326,18 +389,44 @@ impl PopupMenu {
             }
         }
 
-        menu.separators.push(menu.items.len().saturating_sub(1));
-        menu.sections.push((menu.items.len(), "Bluetooth".into()));
-        menu.items.push(PopupItem::new(
-            "Bluetooth",
-            if status.bluetooth_enabled {
-                "activé"
-            } else {
-                "désactivé"
-            },
-            Icon::BluetoothToggle(status.bluetooth_enabled),
-            MenuAction::BluetoothToggle,
-        ));
+        self.separators.push(self.items.len().saturating_sub(1));
+        self.items.push(
+            PopupItem::new(
+                "Paramètres réseau…",
+                "",
+                Icon::Settings,
+                MenuAction::NetworkSettings,
+            )
+            .available(status.network_manager),
+        );
+        if status.ssid.is_some() {
+            self.items.push(PopupItem::new(
+                "Se déconnecter du Wi-Fi",
+                "",
+                Icon::Wifi {
+                    signal: 0,
+                    secured: false,
+                    active: false,
+                },
+                MenuAction::WifiDisconnect,
+            ));
+        }
+    }
+
+    fn add_bluetooth_items(&mut self, status: &SessionStatus) {
+        self.items.push(
+            PopupItem::new(
+                "Bluetooth",
+                if status.bluetooth_enabled {
+                    "activé"
+                } else {
+                    "désactivé"
+                },
+                Icon::BluetoothToggle(status.bluetooth_enabled),
+                MenuAction::BluetoothToggle,
+            )
+            .available(status.bluetooth_available),
+        );
 
         if status.bluetooth_available && status.bluetooth_enabled {
             let mut devices = status.bluetooth_devices.clone();
@@ -351,14 +440,14 @@ impl PopupMenu {
                 let detail = if device.connected {
                     "connecté"
                 } else {
-                    "appairé"
+                    "disponible"
                 };
                 let action = if device.connected {
                     MenuAction::BluetoothDisconnect(device.address.clone())
                 } else {
                     MenuAction::BluetoothConnect(device.address.clone())
                 };
-                menu.items.push(PopupItem::new(
+                self.items.push(PopupItem::new(
                     device.name.clone(),
                     detail,
                     Icon::BluetoothDevice {
@@ -367,36 +456,13 @@ impl PopupMenu {
                     action,
                 ));
             }
-            menu.items.push(PopupItem::new(
+            self.items.push(PopupItem::new(
                 "Rechercher des appareils…",
                 "8 s",
                 Icon::Scan,
                 MenuAction::BluetoothScan,
             ));
         }
-
-        menu.separators.push(menu.items.len().saturating_sub(1));
-        menu.items.push(PopupItem::new(
-            "Paramètres réseau…",
-            "nmtui",
-            Icon::Settings,
-            MenuAction::NetworkSettings,
-        ));
-        if status.ssid.is_some() {
-            menu.items.push(PopupItem::new(
-                "Se déconnecter du Wi-Fi",
-                "",
-                Icon::Wifi {
-                    signal: 0,
-                    secured: false,
-                    active: false,
-                },
-                MenuAction::WifiDisconnect,
-            ));
-        }
-        menu.footer = Some("Clic : connecter   ·   NetworkManager   ·   BlueZ".into());
-        menu.open(x, y, output);
-        menu
     }
 
     fn open(&mut self, x: i32, y: i32, output: Size<i32, Logical>) {
@@ -559,15 +625,7 @@ impl PopupMenu {
                 self.close();
                 action
             }
-            Some((index, HitRegion::Row)) => {
-                let action = if self.items[index].enabled {
-                    self.items[index].action.clone()
-                } else {
-                    MenuAction::None
-                };
-                self.close();
-                action
-            }
+            Some((index, HitRegion::Row)) => self.activate_item(index),
             None => {
                 self.close();
                 MenuAction::Close
@@ -588,17 +646,33 @@ impl PopupMenu {
                 self.selected = (self.selected + 1) % self.items.len();
                 MenuAction::None
             }
-            Keysym::Return | Keysym::KP_Enter => {
-                let action = self.items[self.selected].action.clone();
-                self.close();
-                action
-            }
+            Keysym::Return | Keysym::KP_Enter => self.activate_item(self.selected),
             Keysym::Escape => {
                 self.close();
                 MenuAction::Close
             }
             _ => MenuAction::None,
         }
+    }
+
+    fn activate_item(&mut self, index: usize) -> MenuAction {
+        let item = &self.items[index];
+        if !item.enabled {
+            return MenuAction::None;
+        }
+        let action = item.action.clone();
+        match action {
+            MenuAction::WifiToggle
+            | MenuAction::WifiConnect(_)
+            | MenuAction::WifiConnectSaved(_)
+            | MenuAction::WifiDisconnect
+            | MenuAction::BluetoothToggle
+            | MenuAction::BluetoothScan
+            | MenuAction::BluetoothConnect(_)
+            | MenuAction::BluetoothDisconnect(_) => {}
+            _ => self.close(),
+        }
+        action
     }
 
     pub fn render(
@@ -618,7 +692,8 @@ impl PopupMenu {
         let glass_enabled = config.effects.enabled && config.effects.blur;
         let glow = config.effects.enabled && config.effects.glow;
         let panel = glass_tint(config, theme, config.effects.menu_opacity);
-        let (outline, text, muted, accent, highlight, error) = if let Some(theme) = theme {
+        let icon_ink = IconPalette::for_shell(config, theme).ink();
+        let (outline, text, muted, accent, highlight) = if let Some(theme) = theme {
             let colors = &theme.colors;
             (
                 rgba(colors.glass_border, 160),
@@ -626,7 +701,6 @@ impl PopupMenu {
                 rgba(colors.on_surface_variant, 190),
                 rgba(colors.primary, 255),
                 rgba(colors.glass_highlight, 24),
-                rgba(colors.error, 255),
             )
         } else {
             (
@@ -635,7 +709,6 @@ impl PopupMenu {
                 UiColor::from_css(&config.theme.foreground, 0.62),
                 UiColor::from_css(&config.theme.accent, 1.0),
                 UiColor::rgba(255, 255, 255, 24),
-                UiColor::rgba(248, 113, 113, 255),
             )
         };
 
@@ -714,19 +787,19 @@ impl PopupMenu {
                 }
                 canvas.fill_round_rect(PADDING + 1, row_y + 9, 3, ROW_HEIGHT - 18, 2, accent);
             }
-            let icon_color = if !item.enabled {
-                muted.with_alpha(90)
+            let opacity = if !item.enabled {
+                90
             } else if index == self.selected {
-                accent
+                255
             } else {
-                muted
+                205
             };
             draw_icon(
                 &mut canvas,
                 item.icon,
                 PADDING + 20,
                 row_y + ROW_HEIGHT / 2,
-                icon_color,
+                icon_ink.with_alpha(opacity),
             );
             let text_color = if item.enabled {
                 if index == self.selected {
@@ -740,7 +813,10 @@ impl PopupMenu {
             let detail_width = if item.minimize.is_some() || item.close.is_some() {
                 96
             } else {
-                128
+                canvas
+                    .text_width(fonts, &item.detail, 10.0, false)
+                    .min(width / 2)
+                    + 14
             };
             let label = canvas.ellipsize(
                 fonts,
@@ -773,10 +849,8 @@ impl PopupMenu {
                     &mut canvas,
                     width - 58,
                     row_y + ROW_HEIGHT / 2,
-                    false,
-                    index == self.selected,
-                    accent,
-                    muted,
+                    Glyph::Minimize,
+                    icon_ink.with_alpha(opacity),
                 );
             }
             if item.close.is_some() {
@@ -784,10 +858,8 @@ impl PopupMenu {
                     &mut canvas,
                     width - 28,
                     row_y + ROW_HEIGHT / 2,
-                    true,
-                    index == self.selected,
-                    error,
-                    muted,
+                    Glyph::Close,
+                    icon_ink.with_alpha(opacity),
                 );
             }
             if self.separators.contains(&index) && index + 1 < self.items.len() {
@@ -816,108 +888,20 @@ fn rgba(color: crate::theme::Rgb, alpha: u8) -> UiColor {
     UiColor::rgba(color.r, color.g, color.b, alpha)
 }
 
-fn draw_row_button(
-    canvas: &mut Canvas,
-    center_x: i32,
-    center_y: i32,
-    close: bool,
-    selected: bool,
-    close_color: UiColor,
-    muted: UiColor,
-) {
-    let color = if close {
-        if selected {
-            close_color
-        } else {
-            close_color.with_alpha(170)
-        }
-    } else {
-        muted.with_alpha(if selected { 230 } else { 160 })
-    };
-    canvas.fill_round_rect(center_x - 9, center_y - 9, 18, 18, 6, color.with_alpha(26));
-    if close {
-        canvas.line(
-            (center_x as f32 - 3.0, center_y as f32 - 3.0),
-            (center_x as f32 + 3.0, center_y as f32 + 3.0),
-            1.4,
-            color,
-        );
-        canvas.line(
-            (center_x as f32 + 3.0, center_y as f32 - 3.0),
-            (center_x as f32 - 3.0, center_y as f32 + 3.0),
-            1.4,
-            color,
-        );
-    } else {
-        canvas.line(
-            (center_x as f32 - 4.0, center_y as f32),
-            (center_x as f32 + 4.0, center_y as f32),
-            1.4,
-            color,
-        );
-    }
+fn draw_row_button(canvas: &mut Canvas, x: i32, y: i32, glyph: Glyph, color: UiColor) {
+    canvas.fill_round_rect(x - 9, y - 9, 18, 18, 6, color.with_alpha(26));
+    icons::draw(canvas, glyph, x, y, 15, color);
 }
 
 fn draw_icon(canvas: &mut Canvas, icon: Icon, x: i32, y: i32, color: UiColor) {
     match icon {
-        Icon::Terminal => {
-            canvas.stroke_round_rect(x - 8, y - 8, 16, 16, 4, 1, color);
-            canvas.line(
-                (x as f32 - 4.0, y as f32 - 3.0),
-                (x as f32 - 1.0, y as f32),
-                1.2,
-                color,
-            );
-            canvas.line(
-                (x as f32 - 1.0, y as f32),
-                (x as f32 - 4.0, y as f32 + 3.0),
-                1.2,
-                color,
-            );
-            canvas.fill_rect(x + 1, y + 3, 4, 1, color);
-        }
-        Icon::Search => {
-            canvas.stroke_circle(x - 1, y - 1, 5, 1, color);
-            canvas.line(
-                (x as f32 + 3.0, y as f32 + 3.0),
-                (x as f32 + 7.0, y as f32 + 7.0),
-                1.5,
-                color,
-            );
-        }
-        Icon::Settings => {
-            canvas.stroke_circle(x, y, 6, 1, color);
-            canvas.stroke_circle(x, y, 2, 1, color);
-            for (dx, dy) in [(0, -8), (0, 8), (-8, 0), (8, 0)] {
-                canvas.line(
-                    ((x + dx) as f32, (y + dy) as f32),
-                    ((x + dx / 2) as f32, (y + dy / 2) as f32),
-                    1.3,
-                    color,
-                );
-            }
-        }
-        Icon::Lock => {
-            canvas.stroke_circle(x, y - 2, 4, 1, color);
-            canvas.fill_round_rect(x - 6, y, 12, 9, 3, color);
-        }
-        Icon::Reload => {
-            canvas.stroke_circle(x, y, 6, 1, color);
-            canvas.fill_polygon(
-                &[
-                    (x as f32 + 4.0, y as f32 - 8.0),
-                    (x as f32 + 9.0, y as f32 - 6.0),
-                    (x as f32 + 5.0, y as f32 - 3.0),
-                ],
-                color,
-            );
-        }
-        Icon::Window => {
-            canvas.stroke_round_rect(x - 8, y - 7, 16, 14, 3, 1, color);
-            canvas.fill_rect(x - 8, y - 4, 16, 2, color);
-            canvas.fill_circle(x - 4, y + 2, 1, color);
-            canvas.fill_rect(x - 1, y + 1, 7, 1, color);
-        }
+        Icon::Terminal => icons::draw(canvas, Glyph::Terminal, x, y, 18, color),
+        Icon::Search => icons::draw(canvas, Glyph::Search, x, y, 19, color),
+        Icon::Settings => icons::draw(canvas, Glyph::Settings, x, y, 18, color),
+        Icon::Animations => icons::draw(canvas, Glyph::Video, x, y, 18, color),
+        Icon::Lock => icons::draw(canvas, Glyph::Lock, x, y, 18, color),
+        Icon::Reload => icons::draw(canvas, Glyph::Refresh, x, y, 19, color),
+        Icon::Window => icons::draw(canvas, Glyph::Window, x, y, 19, color),
         Icon::Wifi {
             signal,
             secured,
@@ -985,35 +969,58 @@ fn draw_icon(canvas: &mut Canvas, icon: Icon, x: i32, y: i32, color: UiColor) {
     }
 }
 
-fn draw_bluetooth_rune(canvas: &mut Canvas, x: i32, y: i32, color: UiColor) {
-    canvas.line(
-        (x as f32, (y - 8) as f32),
-        (x as f32, (y + 8) as f32),
-        1.5,
-        color,
-    );
-    canvas.line(
-        (x as f32, (y - 8) as f32),
-        ((x + 6) as f32, (y - 3) as f32),
-        1.5,
-        color,
-    );
-    canvas.line(
-        ((x + 6) as f32, (y - 3) as f32),
-        (x as f32, (y + 2) as f32),
-        1.5,
-        color,
-    );
-    canvas.line(
-        (x as f32, (y + 2) as f32),
-        ((x + 6) as f32, (y + 7) as f32),
-        1.5,
-        color,
-    );
-    canvas.line(
-        ((x + 6) as f32, (y + 7) as f32),
-        (x as f32, (y + 8) as f32),
-        1.5,
-        color,
-    );
+pub(crate) fn draw_bluetooth_rune(canvas: &mut Canvas, x: i32, y: i32, color: UiColor) {
+    icons::draw(canvas, Glyph::Bluetooth, x, y, 19, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::status::{BluetoothDevice, WifiNetwork};
+
+    #[test]
+    fn wireless_dashboards_keep_separate_actions_and_remain_open() {
+        let status = SessionStatus {
+            network_manager: true,
+            wifi_enabled: true,
+            networks: vec![WifiNetwork {
+                ssid: "Maison".into(),
+                ..Default::default()
+            }],
+            bluetooth_available: true,
+            bluetooth_enabled: true,
+            bluetooth_devices: vec![BluetoothDevice {
+                name: "Casque".into(),
+                address: "AA:BB:CC:DD:EE:FF".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let output = (1280, 800).into();
+        let mut wifi = PopupMenu::network(120, 48, output, &status, Connectivity::Wifi);
+        let mut bluetooth = PopupMenu::network(164, 48, output, &status, Connectivity::Bluetooth);
+        assert!(wifi.items.iter().any(|item| item.label == "Maison"));
+        assert!(!wifi.items.iter().any(|item| item.label == "Casque"));
+        assert!(bluetooth.items.iter().any(|item| item.label == "Casque"));
+        assert!(!bluetooth.items.iter().any(|item| item.label == "Maison"));
+        assert_eq!(wifi.activate_item(0), MenuAction::WifiToggle);
+        assert_eq!(bluetooth.activate_item(0), MenuAction::BluetoothToggle);
+        assert_eq!(wifi.connectivity(), Some(Connectivity::Wifi));
+        assert_eq!(bluetooth.connectivity(), Some(Connectivity::Bluetooth));
+    }
+
+    #[test]
+    fn absent_wireless_services_cannot_trigger_dashboard_actions() {
+        for connectivity in [Connectivity::Wifi, Connectivity::Bluetooth] {
+            let mut menu = PopupMenu::network(
+                120,
+                48,
+                (1280, 800).into(),
+                &SessionStatus::default(),
+                connectivity,
+            );
+            assert_eq!(menu.activate_item(0), MenuAction::None);
+            assert_eq!(menu.connectivity(), Some(connectivity));
+        }
+    }
 }

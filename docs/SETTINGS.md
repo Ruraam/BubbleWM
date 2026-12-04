@@ -2,6 +2,55 @@
 
 BubbleSettings is the graphical control center for BubbleWM and its optional desktop components. It is a separate application, not a window embedded into the compositor.
 
+## Appearance
+
+Launch `bubble-settings` from the desktop menu or application launcher. The
+Appearance tab previews the wallpaper, the actual BubbleColor palette,
+contrast ratios and sample window effects without changing the desktop.
+**Clarté du verre** adjusts the shared BubbleColor tint of the bar and
+the compositor's window decorations. The scene beneath the bar and the
+front window on each output is blurred with Dual Kawase. A window's
+translucent pixels reveal its backdrop. Fullscreen and lock screens keep
+their own rendering.
+**Apply** writes the edited preferences and asks the running session to
+reload. The preview uses sample windows to illustrate the effects.
+
+BubbleSession loads the administrator's `/etc/bubblewm/session.toml` and
+overlays the logged-in user's preferences from
+`$XDG_CONFIG_HOME/bubblewm/config.toml` or `~/.config/bubblewm/config.toml`.
+The administrator selects the session backend and lock PAM service. Invalid
+preferences at login fall back to the system defaults. A failed live reload
+reports the error and keeps the active settings. Output arrangement and
+scale changes are read at the next native login.
+
+BubbleColor publishes a complete palette even with a manual accent or a
+missing wallpaper. BubblePanel uses the runtime palette over IPC, and
+BubbleSettings generates draft colors with the same code. Before sign-in,
+BubbleGreeter uses the BubbleColor palette derived from the system
+configuration.
+
+## Icons, pointer and transitions
+
+The **Icônes** tab displays the 64 BubbleWM symbols in the current draft
+palette. Every symbol uses the same BubbleColor accent, with a tone adjustment
+for contrast where needed. The launcher selects a shape using each desktop
+entry’s icon name and categories. The bar, window controls and menus use the
+same accent. Inactive controls use lower opacity. The `bubble` pointer follows
+the BubbleColor accent, foreground and glass highlight. Its size is specified
+in logical pixels.
+
+**Animations** is available in the desktop menu and in BubbleSettings.
+Configure the duration, easing and the opening, closing, minimizing and
+workspace transitions. The preview samples the compositor's animation
+engine. The cube effect is a scale-and-slide transition and the wobble is a
+decaying oscillation.
+
+**Autres réglages** searches the supported compositor sections, including
+outputs, input, decorations, the built-in bar, notifications and power.
+System-owned settings and planned settings are identified in the interface.
+The Wi-Fi and Bluetooth capsules open separate animated connection menus.
+The menus depend on NetworkManager and BlueZ respectively.
+
 ## User experience
 
 The application must make common changes discoverable without requiring users to know configuration keys or edit files manually.

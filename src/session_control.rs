@@ -32,8 +32,9 @@ pub fn read_worker_hello<R: Read>(reader: &mut R) -> io::Result<()> {
     Ok(())
 }
 
-/// Waits for the supervisor's explicit approval before the worker starts the
-/// compositor. EOF or any other marker means the session must be aborted.
+/// Waits until the supervisor has accepted responsibility for the logind
+/// scope. Only a worker with a successful PAM open can start the compositor.
+/// EOF or any other marker means the session must be aborted.
 pub fn read_supervisor_approval<R: Read>(reader: &mut R) -> io::Result<()> {
     let mut approval = [0_u8; SUPERVISOR_APPROVAL.len()];
     reader.read_exact(&mut approval)?;
@@ -59,7 +60,7 @@ pub fn read_supervisor_approval_with_timeout(
     }
 }
 
-/// Non-secret metadata reported by a worker after PAM has opened the session.
+/// Non-secret metadata reported after a PAM module registers a logind session.
 ///
 /// The supervisor must independently resolve `session_id` through logind and
 /// validate the returned session, UID, scope and runtime directory. None of
@@ -505,8 +506,9 @@ impl Drop for WorkerProcess {
 
 /// Owns the private channel and process handle for one bootstrapped worker.
 ///
-/// Normal shutdown closes the channel first, allowing the worker to observe
-/// EOF and exit cleanly. A timeout falls back to the bounded TERM/KILL path.
+/// A normal session keeps the channel open while waiting for the worker.
+/// An explicit shutdown closes it first and allows the worker to clean up
+/// before falling back to the bounded TERM/KILL path.
 pub struct SessionWorker {
     channel: Option<UnixStream>,
     process: WorkerProcess,
@@ -538,7 +540,8 @@ impl SessionWorker {
         self.process.try_wait()
     }
 
-    /// Waits for the worker to finish its PAM and desktop-session cleanup.
+    /// Waits for the desktop session and PAM cleanup to finish with the
+    /// supervisor channel still open.
     pub fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
         self.process.wait()
     }
@@ -553,10 +556,8 @@ impl SessionWorker {
         timeout: Duration,
         termination_grace: Duration,
     ) -> io::Result<(std::process::ExitStatus, bool)> {
-        // The desktop session has ended: close the control socket now so
-        // the worker can observe EOF and perform its PAM/session cleanup.
-        // While the session is active, the caller keeps this channel open;
-        // this method is specifically the post-session cleanup wait.
+        // This is a shutdown request. During an active session, use `wait`
+        // so the worker keeps receiving the supervisor's liveness signal.
         self.channel.take();
 
         if let Some(status) = self.process.wait_timeout(timeout)? {
@@ -631,8 +632,8 @@ impl SessionWorker {
     }
 
     /// Approves compositor startup after the supervisor has independently
-    /// validated the worker's metadata against logind. The channel is closed
-    /// immediately after the one-way approval is sent.
+    /// validated the worker's metadata against logind. The channel remains
+    /// open as the supervisor's liveness signal throughout the session.
     pub fn approve_session(&mut self) -> io::Result<()> {
         if !self.metadata_received {
             return Err(invalid_input(
@@ -652,8 +653,6 @@ impl SessionWorker {
             let _ = self.abort_and_reap(Duration::from_secs(1));
             return Err(error);
         }
-        // Do not close the channel here: its lifetime is the worker's
-        // supervisor-liveness signal after compositor startup.
         Ok(())
     }
 

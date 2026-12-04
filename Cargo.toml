@@ -13,11 +13,14 @@ members = ["bubble-ipc", "bubblepanel", "bubble-greeter"]
 resolver = "3"
 
 [dependencies]
+bubble-greeter = { path = "bubble-greeter" }
 bubble-ipc = { path = "bubble-ipc" }
 bubble-theme-engine = { path = "vendor/bubble-theme-engine" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "0.8"
+tempfile = "3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 smithay = { version = "0.7", default-features = false, features = [
@@ -39,6 +42,4 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 fontdue = "0.9"
 tiny-skia = "0.11"
 zbus = { version = "4", features = ["blocking"] }
-
-[dev-dependencies]
-tempfile = "3"
+zeroize = "1"

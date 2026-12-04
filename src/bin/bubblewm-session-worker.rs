@@ -5,18 +5,20 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use bubblewm::auth::PamLoginSession;
+use bubblewm::config::SESSION_CONFIG;
 use bubblewm::session_control::{
-    read_supervisor_approval_with_timeout, take_worker_channel, validate_password_pipe_fd,
-    write_session_ready,
+    SessionReady, read_supervisor_approval_with_timeout, take_worker_channel,
+    validate_password_pipe_fd, write_session_ready,
 };
 
 const WORKER_HELLO: &[u8; 8] = b"BUBWORK1";
 const MAX_PASSWORD_BYTES: usize = 1024;
 const COMPOSITOR: &str = "/usr/bin/bubblewm";
-const SESSION_CONFIG: &str = "/etc/bubblewm/session.toml";
+const GREETER: &str = "/usr/libexec/bubblewm-greeter";
 const TERMINATION_GRACE: Duration = Duration::from_secs(5);
 const SUPERVISOR_APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -31,9 +33,16 @@ fn main() {
 }
 
 fn run() -> Result<i32, String> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--greeter")
+    {
+        let arguments: Vec<OsString> = std::env::args_os().collect();
+        return run_greeter(&arguments[2..]);
+    }
     // Own fd 3 before parsing arguments, reading the secret, or logging.
     let mut channel = take_worker_channel().map_err(|error| error.to_string())?;
-    close_unrelated_fds()
+    close_unrelated_fds(4)
         .map_err(|error| format!("impossible de fermer les descripteurs hérités: {error}"))?;
     announce_worker(&mut channel).map_err(|error| error.to_string())?;
 
@@ -64,19 +73,35 @@ fn run() -> Result<i32, String> {
             "impossible de fermer le pipe du mot de passe: {error}"
         ));
     }
-    let session = PamLoginSession::open(user, &password, tty);
+    let session = PamLoginSession::open_for_worker(user, &password, tty);
     wipe_string(&mut password);
-    let session = session?;
+    let (session, opened) = session?;
 
-    let ready = session.session_ready()?;
-    write_session_ready(&mut channel, &ready)
-        .map_err(|error| format!("impossible d'annoncer les métadonnées de session: {error}"))?;
-    read_supervisor_approval_with_timeout(&mut channel, SUPERVISOR_APPROVAL_TIMEOUT).map_err(
-        |error| format!("le superviseur n'a pas autorisé le démarrage de la session: {error}"),
+    let ready = session.session_ready();
+    if let Err(open_error) = opened {
+        // An earlier module can already have created a logind scope. Keep
+        // the worker alive until the supervisor has taken over scope cleanup.
+        if let Ok(ready) = ready
+            && let Err(error) = hand_off_logind(&mut channel, &ready)
+        {
+            eprintln!(
+                "bubblewm-session-worker: transfert de la session partielle impossible: {error}"
+            );
+        }
+        return Err(match session.close() {
+            Ok(()) => open_error,
+            Err(error) => format!("{open_error}. Échec du nettoyage PAM: {error}"),
+        });
+    }
+    hand_off_logind(&mut channel, &ready?)?;
+
+    let mut process = session.spawn_user_command(
+        OsStr::new(COMPOSITOR),
+        &[
+            OsString::from("--managed-session"),
+            OsString::from(SESSION_CONFIG),
+        ],
     )?;
-
-    let mut process =
-        session.spawn_user_command(OsStr::new(COMPOSITOR), &[OsString::from(SESSION_CONFIG)])?;
     let (status, supervisor_lost) = process
         .wait_while_supervised(&mut channel, Duration::from_millis(100), TERMINATION_GRACE)
         .map_err(|error| format!("surveillance de la session impossible: {error}"))?;
@@ -94,6 +119,29 @@ fn run() -> Result<i32, String> {
     if supervisor_lost {
         return Err("le superviseur a disparu; la session utilisateur a été arrêtée".into());
     }
+    Ok(status.code().unwrap_or(1))
+}
+
+fn hand_off_logind(channel: &mut UnixStream, ready: &SessionReady) -> Result<(), String> {
+    write_session_ready(channel, ready)
+        .map_err(|error| format!("impossible d'annoncer les métadonnées de session: {error}"))?;
+    read_supervisor_approval_with_timeout(channel, SUPERVISOR_APPROVAL_TIMEOUT)
+        .map_err(|error| format!("le superviseur n'a pas accepté la session logind: {error}"))
+}
+
+fn run_greeter(arguments: &[OsString]) -> Result<i32, String> {
+    if unsafe { libc::geteuid() } != 0 || arguments.len() < 3 {
+        return Err("le greeter doit être lancé par BubbleSession".into());
+    }
+    close_unrelated_fds(3)
+        .map_err(|error| format!("impossible de fermer les descripteurs hérités: {error}"))?;
+    let tty = arguments[0].to_str().ok_or("terminal invalide")?;
+    validate_vt(tty)?;
+    let session = PamLoginSession::open_greeter(tty)?;
+    let mut greeter = session.spawn_user_command(OsStr::new(GREETER), &arguments[1..])?;
+    let status = greeter.wait().map_err(|error| error.to_string())?;
+    drop(greeter);
+    session.close()?;
     Ok(status.code().unwrap_or(1))
 }
 
@@ -121,12 +169,12 @@ fn close_password_pipe(fd: libc::c_int) -> io::Result<()> {
     Ok(())
 }
 
-/// Closes every inherited descriptor except stdio and the private control socket.
+/// Closes inherited descriptors above the last descriptor this mode owns.
 ///
 /// The worker is single-threaded at this point. Linux close_range is preferred;
 /// the /proc fallback is used on kernels that do not provide the syscall.
-fn close_unrelated_fds() -> io::Result<()> {
-    let result = unsafe { libc::syscall(libc::SYS_close_range, 4_u32, u32::MAX, 0_u32) };
+fn close_unrelated_fds(first: libc::c_int) -> io::Result<()> {
+    let result = unsafe { libc::syscall(libc::SYS_close_range, first as u32, u32::MAX, 0_u32) };
     if result == 0 {
         return Ok(());
     }
@@ -147,7 +195,7 @@ fn close_unrelated_fds() -> io::Result<()> {
             continue;
         };
         if let Ok(fd) = name.parse::<libc::c_int>() {
-            if fd >= 4 {
+            if fd >= first {
                 descriptors.push(fd);
             }
         }

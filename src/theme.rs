@@ -49,6 +49,65 @@ impl Rgb {
     pub fn to_hex(self) -> String {
         format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
     }
+
+    pub fn from_hex(value: &str) -> Result<Self> {
+        parse_engine_color(value)
+    }
+
+    pub fn mix(self, other: Self, amount: f32) -> Self {
+        let blend =
+            |a: u8, b: u8| (f32::from(a) * (1.0 - amount) + f32::from(b) * amount).round() as u8;
+        Self::new(
+            blend(self.r, other.r),
+            blend(self.g, other.g),
+            blend(self.b, other.b),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct GlassColors {
+    pub tint: Rgb,
+    pub text: Rgb,
+    pub border: Rgb,
+    pub highlight: Rgb,
+}
+
+pub fn glass_colors(config: &crate::config::Config, theme: Option<&ThemeDocument>) -> GlassColors {
+    let decode = |value: &str, fallback| Rgb::from_hex(value).unwrap_or(fallback);
+    let manual;
+    let colors = match theme {
+        Some(theme) => &theme.colors,
+        None => {
+            manual = manual_palette(&config.theme);
+            &manual.colors
+        }
+    };
+    let base = decode(&config.effects.glass_tint, colors.glass_tint);
+    let accent = colors.primary;
+    let foreground = colors.on_surface;
+    let background = colors.background;
+    let tint = base.mix(
+        accent.mix(Rgb::WHITE, 0.38),
+        config.effects.glass_brightness,
+    );
+    let effective = if config.effects.enabled && config.effects.transparency {
+        background.mix(tint, config.effects.bar_opacity)
+    } else {
+        tint
+    };
+    let target = ThemeOptions::from(&config.theme).contrast_target;
+    let text = if contrast_ratio(foreground, effective) >= target {
+        foreground
+    } else {
+        readable_foreground(effective, target)
+    };
+    GlassColors {
+        tint,
+        text,
+        border: colors.glass_border,
+        highlight: colors.glass_highlight,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -65,6 +124,27 @@ impl Default for ThemeOptions {
             mode: ColorMode::Dark,
             style: PaletteStyle::Balanced,
             contrast_target: 4.5,
+        }
+    }
+}
+
+impl From<&crate::config::ThemeConfig> for ThemeOptions {
+    fn from(config: &crate::config::ThemeConfig) -> Self {
+        Self {
+            mode: match config.palette_mode.as_str() {
+                "light" => ColorMode::Light,
+                _ => ColorMode::Dark,
+            },
+            style: match config.palette_style.as_str() {
+                "vivid" => PaletteStyle::Vivid,
+                "muted" => PaletteStyle::Muted,
+                _ => PaletteStyle::Balanced,
+            },
+            contrast_target: if config.automatic_contrast {
+                config.contrast_target
+            } else {
+                4.5
+            },
         }
     }
 }
@@ -129,6 +209,57 @@ pub struct ThemeDocument {
     pub source_file: String,
     pub colors: SemanticColors,
     pub diagnostics: ThemeDiagnostics,
+}
+
+/// Resolve the same semantic roles for explicit user colors and boot fallback.
+pub fn manual_palette(config: &crate::config::ThemeConfig) -> ThemeDocument {
+    let mut options = ThemeOptions::from(config);
+    let primary = Rgb::from_hex(&config.accent).unwrap_or(Rgb::new(34, 211, 238));
+    let background = Rgb::from_hex(&config.background).unwrap_or(Rgb::new(12, 35, 64));
+    let foreground = Rgb::from_hex(&config.foreground).unwrap_or(Rgb::WHITE);
+    options.mode =
+        if contrast_ratio(Rgb::WHITE, background) > contrast_ratio(Rgb::BLACK, background) {
+            ColorMode::Dark
+        } else {
+            ColorMode::Light
+        };
+    let mut colors = build_semantic_colors(Hsl::from_rgb(primary), &options);
+    let target = options.contrast_target;
+    colors.primary = primary;
+    colors.on_primary = readable_foreground(primary, target);
+    colors.background = background;
+    colors.on_background = foreground;
+    colors.surface = background;
+    colors.on_surface = foreground;
+    colors.on_surface_variant = foreground.mix(background, 0.18);
+    colors.surface_variant = background.mix(foreground, 0.10);
+    colors.surface_elevated = background.mix(foreground, 0.07);
+    colors.surface_overlay = background.mix(foreground, 0.14);
+    colors.outline = primary;
+    colors.outline_variant = background.mix(primary, 0.32);
+    colors.glass_tint = background;
+    colors.glass_border = background.mix(primary, 0.66);
+    colors.glass_highlight = Rgb::WHITE;
+
+    let diagnostics = ThemeDiagnostics {
+        sampled_pixels: 0,
+        selected_wallpaper_color: primary,
+        on_surface_contrast: contrast_ratio(colors.on_surface, colors.surface),
+        on_background_contrast: contrast_ratio(colors.on_background, colors.background),
+        on_primary_contrast: contrast_ratio(colors.on_primary, colors.primary),
+        on_secondary_contrast: contrast_ratio(colors.on_secondary, colors.secondary),
+        on_tertiary_contrast: contrast_ratio(colors.on_tertiary, colors.tertiary),
+    };
+
+    ThemeDocument {
+        schema_version: THEME_SCHEMA_VERSION,
+        mode: options.mode,
+        style: options.style,
+        contrast_target: target,
+        source_file: String::new(),
+        colors,
+        diagnostics,
+    }
 }
 
 /// Generate the compositor palette with the shared BubbleOS theme engine.
@@ -649,6 +780,21 @@ fn dominant_color(pixels: &[Rgb]) -> Option<Rgb> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_mode_publishes_all_roles_with_the_exact_user_accent() {
+        let config = crate::config::ThemeConfig {
+            accent: "#BEE7CC".into(),
+            background: "#21293B".into(),
+            foreground: "#FFFFFF".into(),
+            ..crate::config::ThemeConfig::default()
+        };
+        let theme = manual_palette(&config);
+        assert_eq!(theme.diagnostics.sampled_pixels, 0);
+        assert_eq!(theme.colors.primary, Rgb::new(190, 231, 204));
+        assert_eq!(theme.colors.surface, theme.colors.background);
+        assert!(theme.diagnostics.on_primary_contrast >= theme.contrast_target);
+    }
 
     #[test]
     fn ok_lab_round_trip_is_close_for_srgb_colors() {

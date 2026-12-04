@@ -1,0 +1,6 @@
+#%PAM-1.0
+# Register only the dedicated greeter's seat session.
+auth    requisite pam_deny.so
+account requisite pam_deny.so
+session requisite pam_succeed_if.so user = bubble-greeter
+session required  pam_systemd.so class=greeter type=wayland

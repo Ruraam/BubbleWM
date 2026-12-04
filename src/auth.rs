@@ -180,6 +180,7 @@ pub fn authenticate_login_user(user: &str, password: &str) -> Result<(), String>
 /// still open and close the PAM session and establish the user's process
 /// credentials before it starts the desktop.
 pub fn authenticate_user(user: &str, password: &str, service: &str) -> Result<(), String> {
+    validate_credentials(user, password, service)?;
     let mut pam = PamHandle::start(user, password, service, None)?;
     pam.authenticate_account()
 }
@@ -194,7 +195,7 @@ pub struct LoginIdentity {
     pub shell: PathBuf,
 }
 
-/// Owns a successfully opened PAM login session.
+/// Owns a PAM login session and its cleanup, including after a partial open.
 ///
 /// This function changes supplementary groups for the lifetime of the object.
 /// Call it only from a dedicated, single-threaded root supervisor process; do
@@ -212,6 +213,33 @@ impl PamLoginSession {
     /// Authenticates a selected account, opens its PAM session, and keeps that
     /// session active until this object is closed or dropped.
     pub fn open(user: &str, password: &str, tty: &str) -> Result<Self, String> {
+        let (session, opened) = Self::open_for_worker(user, password, tty)?;
+        opened?;
+        Ok(session)
+    }
+
+    /// Keeps the PAM handle and any logind metadata after an open failure so
+    /// the worker can hand off the partial scope before rolling back PAM.
+    pub fn open_for_worker(
+        user: &str,
+        password: &str,
+        tty: &str,
+    ) -> Result<(Self, Result<(), String>), String> {
+        Self::open_session(user, Some(password), tty)
+    }
+
+    /// Registers the dedicated login screen with logind using its own PAM stack.
+    pub fn open_greeter(tty: &str) -> Result<Self, String> {
+        let (session, opened) = Self::open_session(crate::greeter::GREETER_ACCOUNT, None, tty)?;
+        opened?;
+        Ok(session)
+    }
+
+    fn open_session(
+        user: &str,
+        password: Option<&str>,
+        tty: &str,
+    ) -> Result<(Self, Result<(), String>), String> {
         if unsafe { libc::geteuid() } != 0 {
             return Err("L'ouverture d'une session PAM exige les privilèges système".into());
         }
@@ -220,7 +248,9 @@ impl PamLoginSession {
                 "La session PAM doit être ouverte par un superviseur isolé sans threads".into(),
             );
         }
-        validate_credentials(user, password, LOGIN_PAM_SERVICE)?;
+        if let Some(password) = password {
+            validate_credentials(user, password, LOGIN_PAM_SERVICE)?;
+        }
         if !tty.starts_with("/dev/") || tty.len() > 256 || tty.chars().any(char::is_control) {
             return Err("Terminal PAM invalide".into());
         }
@@ -233,18 +263,28 @@ impl PamLoginSession {
         let mut groups = SupplementaryGroups::current()?;
         groups.switch_to(&user_c, identity.gid)?;
 
-        let mut pam = PamHandle::start(user, password, LOGIN_PAM_SERVICE, Some(tty))?;
-        pam.authenticate_account()?;
-        pam.establish_credentials()?;
-        pam.open_session()?;
+        let mut pam = if let Some(password) = password {
+            let mut pam = PamHandle::start(user, password, LOGIN_PAM_SERVICE, Some(tty))?;
+            pam.authenticate_account()?;
+            pam.establish_credentials()?;
+            pam
+        } else {
+            // The greeter account cannot log in as a desktop user. This
+            // fixed service opens only its logind device session.
+            PamHandle::start(user, "", "bubblewm-greeter", Some(tty))?
+        };
+        let opened = pam.open_session();
         let environment = pam.environment();
 
-        Ok(Self {
-            pam,
-            groups,
-            identity,
-            environment,
-        })
+        Ok((
+            Self {
+                pam,
+                groups,
+                identity,
+                environment,
+            },
+            opened,
+        ))
     }
 
     /// Starts a trusted absolute-path program as the authenticated user with a
@@ -258,6 +298,9 @@ impl PamLoginSession {
     ) -> Result<ManagedUserProcess, String> {
         if !self.groups.changed {
             return Err("La session PAM est déjà fermée".into());
+        }
+        if self.pam.session != PamSessionState::Open {
+            return Err("La session PAM n'a pas été ouverte".into());
         }
         if !std::path::Path::new(program).is_absolute() {
             return Err("Le programme de session doit être un chemin absolu".into());
@@ -299,7 +342,7 @@ impl PamLoginSession {
         Ok(ManagedUserProcess::new(child))
     }
 
-    /// Builds the non-secret session metadata announced after PAM opens the session.
+    /// Builds non-secret metadata if a PAM module registered a logind session.
     ///
     /// The supervisor must compare this claim with an independent logind lookup.
     pub fn session_ready(&self) -> Result<crate::session_control::SessionReady, String> {
@@ -552,6 +595,13 @@ fn process_group_exists(process_group: libc::pid_t) -> std::io::Result<bool> {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum PamSessionState {
+    Closed,
+    Partial,
+    Open,
+}
+
 struct PamHandle {
     handle: *mut c_void,
     _user: CString,
@@ -559,12 +609,11 @@ struct PamHandle {
     _password: CString,
     last_status: c_int,
     credentials_established: bool,
-    session_open: bool,
+    session: PamSessionState,
 }
 
 impl PamHandle {
     fn start(user: &str, password: &str, service: &str, tty: Option<&str>) -> Result<Self, String> {
-        validate_credentials(user, password, service)?;
         let user_c = CString::new(user).map_err(|_| "Identifiant invalide".to_owned())?;
         let service_c = CString::new(service).map_err(|_| "Service PAM invalide".to_owned())?;
         let mut password_c =
@@ -597,7 +646,7 @@ impl PamHandle {
             _password: password_c,
             last_status: PAM_SUCCESS,
             credentials_established: false,
-            session_open: false,
+            session: PamSessionState::Closed,
         };
         if let Some(tty) = tty {
             let tty_c = CString::new(tty).map_err(|_| "Terminal PAM invalide".to_owned())?;
@@ -653,12 +702,14 @@ impl PamHandle {
     }
 
     fn open_session(&mut self) -> Result<(), String> {
+        // A later module can fail after earlier modules acquired resources.
+        self.session = PamSessionState::Partial;
         let status = unsafe { pam_open_session(self.handle, 0) };
         self.last_status = status;
         if status != PAM_SUCCESS {
             return Err(format!("Impossible d'ouvrir la session PAM ({status})"));
         }
-        self.session_open = true;
+        self.session = PamSessionState::Open;
         Ok(())
     }
 
@@ -696,10 +747,10 @@ impl PamHandle {
             return Ok(());
         }
         let mut errors = Vec::new();
-        if self.session_open {
+        if self.session != PamSessionState::Closed {
             let status = unsafe { pam_close_session(self.handle, 0) };
             self.last_status = status;
-            self.session_open = false;
+            self.session = PamSessionState::Closed;
             if status != PAM_SUCCESS {
                 errors.push(format!("Échec de fermeture de la session PAM ({status})"));
             }

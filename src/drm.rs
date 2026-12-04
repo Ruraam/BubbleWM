@@ -4,11 +4,10 @@
 //! takes over the primary GPU on a bare TTY, runs a libinput event loop and
 //! presents the same scene as the nested Winit backend.
 //!
-//! Version 1 targets a single primary GPU and a single connected output.
-//! Monitor hotplug reconfiguration is intentionally deferred: the output is
-//! discovered once at startup and the compositor keeps running on it.
+//! The primary GPU is monitored for connector changes throughout the session.
 
 use std::{
+    os::unix::fs::MetadataExt,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -32,7 +31,7 @@ use smithay::{
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{ImportMemWl, gles::GlesRenderer},
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
-        udev::{all_gpus, primary_gpu},
+        udev::{UdevBackend, UdevEvent, all_gpus, primary_gpu},
     },
     output::{Mode as WlMode, Output, PhysicalProperties, Scale},
     reexports::{
@@ -49,7 +48,7 @@ use smithay::{
         rustix::fs::OFlags,
         wayland_server::Display,
     },
-    utils::{DeviceFd, Transform},
+    utils::{DeviceFd, Logical, Point, Rectangle, Transform},
     wayland::socket::ListeningSocketSource,
 };
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
@@ -57,7 +56,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     compositor::{CompositorStateData, install_signal_handlers, shutdown_requested},
-    config::Config,
+    config::{Config, ConfigFiles, DisplaysConfig},
     ipc::{CoreCommandReceiver, IpcRuntime},
     render::BubbleRenderElement,
 };
@@ -86,28 +85,39 @@ struct DrmBackend {
     /// Clone of the libinput context, used for suspend/resume.
     libinput: Libinput,
     manager: BubbleDrmManager,
-    drm_output: BubbleDrmOutput,
+    outputs: Vec<DrmHead>,
+    displays: DisplaysConfig,
+    disable_overlays: bool,
     renderer: GlesRenderer,
-    crtc: crtc::Handle,
-    frame_pending: bool,
     render_scheduled: bool,
-    needs_redraw: bool,
     frame_duration: Duration,
     start_time: Instant,
+    last_frame_callbacks: Instant,
     keyboards: Vec<InputDevice>,
+}
+
+struct DrmHead {
+    output: Output,
+    scanout: BubbleDrmOutput,
+    crtc: crtc::Handle,
+    connector: connector::Handle,
+    mode: DrmMode,
+    frame_pending: bool,
 }
 
 struct DrmState {
     compositor: CompositorStateData,
     backend: DrmBackend,
     handle: LoopHandle<'static, DrmState>,
-    ipc_commands: CoreCommandReceiver,
+    ipc_commands: Option<CoreCommandReceiver>,
 }
 
 impl DrmState {
     /// Schedules a repaint, coalescing multiple requests into one callback.
     fn schedule_render(&mut self, delay: Duration) {
-        if self.backend.render_scheduled || self.backend.frame_pending {
+        if self.backend.render_scheduled
+            || self.backend.outputs.iter().all(|head| head.frame_pending)
+        {
             return;
         }
         self.backend.render_scheduled = true;
@@ -130,97 +140,164 @@ impl DrmState {
     }
 
     fn request_redraw(&mut self) {
-        self.backend.needs_redraw = true;
         self.schedule_render(Duration::ZERO);
     }
 
-    /// Builds the scene and submits it to the DRM compositor.
+    /// Submits independent frames to the CRTCs that have completed their last flip.
     fn render(&mut self) {
-        if self.backend.frame_pending {
-            return;
-        }
-
-        let scale = 1.0;
-        self.compositor.refresh_overlays();
-        self.compositor.cursor_pixmap(scale);
-        let elements = self
-            .compositor
-            .scene_elements(&mut self.backend.renderer, scale);
-        let clear_color = self.compositor.clear_color();
-
-        let result = self.backend.drm_output.render_frame(
-            &mut self.backend.renderer,
-            &elements,
-            clear_color,
-            FrameFlags::DEFAULT,
-        );
-
-        match result {
-            Ok(frame) => {
-                self.backend.needs_redraw = false;
-                if frame.is_empty {
-                    // Nothing changed since the last frame. The next input or
-                    // client commit will request a new repaint.
-                    return;
-                }
-                match self.backend.drm_output.queue_frame(()) {
-                    Ok(()) => self.backend.frame_pending = true,
-                    Err(error) => {
-                        warn!(%error, "cannot queue a DRM frame");
-                        self.schedule_render(self.backend.frame_duration);
-                    }
-                }
+        self.compositor.propagate_overlay_damage();
+        let mut retry = false;
+        let mut empty = false;
+        let mut reset = false;
+        for head in &mut self.backend.outputs {
+            if head.frame_pending {
+                continue;
             }
-            Err(error) => {
-                self.backend.needs_redraw = true;
-                if matches!(
-                    &error,
-                    RenderFrameError::PrepareFrame(FrameError::DrmError(DrmError::DeviceInactive))
-                ) {
+            let (elements, clear_color) = self
+                .compositor
+                .render_output(&head.output, &mut self.backend.renderer);
+            match head.scanout.render_frame(
+                &mut self.backend.renderer,
+                &elements,
+                clear_color,
+                FrameFlags::DEFAULT,
+            ) {
+                Ok(frame) if frame.is_empty => empty = true,
+                Ok(_) => match head.scanout.queue_frame(()) {
+                    Ok(()) => head.frame_pending = true,
+                    Err(error) => {
+                        warn!(%error, output = %head.output.name(), "cannot queue a DRM frame");
+                        retry = true;
+                    }
+                },
+                Err(RenderFrameError::PrepareFrame(FrameError::DrmError(
+                    DrmError::DeviceInactive,
+                ))) => {
                     debug!("DRM device is inactive; waiting for session resume");
                     return;
                 }
-                if matches!(
-                    &error,
-                    RenderFrameError::PrepareFrame(FrameError::DrmError(DrmError::TestFailed(_)))
-                ) {
-                    if let Err(error) = self.backend.manager.device_mut().reset_state() {
-                        warn!(%error, "cannot reset the DRM device state");
-                    }
+                Err(error) => {
+                    reset |= matches!(
+                        &error,
+                        RenderFrameError::PrepareFrame(FrameError::DrmError(DrmError::TestFailed(
+                            _
+                        )))
+                    );
+                    warn!(%error, output = %head.output.name(), "cannot render a DRM frame");
+                    retry = true;
                 }
-                warn!(%error, "cannot render a DRM frame");
-                self.schedule_render(self.backend.frame_duration);
+            }
+        }
+        if reset && let Err(error) = self.backend.manager.device_mut().reset_state() {
+            warn!(%error, "cannot reset the DRM device state");
+        }
+        if retry {
+            self.schedule_render(self.backend.frame_duration);
+        }
+        if empty && !self.backend.outputs.iter().any(|head| head.frame_pending) {
+            // Clients may need a callback before they can submit their next
+            // buffer, even when none of the scanouts queued a flip.
+            let now = Instant::now();
+            let elapsed = now.duration_since(self.backend.last_frame_callbacks);
+            let delay = self.backend.frame_duration.saturating_sub(elapsed);
+            if delay.is_zero() {
+                self.send_frame_callbacks(now);
+            } else {
+                self.schedule_render(delay);
             }
         }
     }
 
-    /// Handles a vblank for the output CRTC.
     fn frame_finished(&mut self, crtc: crtc::Handle) {
-        if crtc != self.backend.crtc || !self.backend.frame_pending {
+        let Some(head) = self
+            .backend
+            .outputs
+            .iter_mut()
+            .find(|head| head.crtc == crtc && head.frame_pending)
+        else {
             return;
+        };
+        head.frame_pending = false;
+        if let Err(error) = head.scanout.frame_submitted() {
+            warn!(%error, output = %head.output.name(), "cannot complete a DRM frame");
         }
-
-        self.backend.frame_pending = false;
-        if let Err(error) = self.backend.drm_output.frame_submitted() {
-            warn!(%error, "cannot complete a DRM frame");
+        let now = Instant::now();
+        // Two simultaneous vblanks must not double the callback rate.
+        if now.duration_since(self.backend.last_frame_callbacks)
+            >= self.backend.frame_duration.mul_f64(0.5)
+        {
+            self.send_frame_callbacks(now);
         }
+        self.schedule_render(self.backend.frame_duration.mul_f64(0.6));
+    }
 
-        let time = self.backend.start_time.elapsed().as_millis() as u32;
+    fn send_frame_callbacks(&mut self, now: Instant) {
+        self.backend.last_frame_callbacks = now;
+        let time = now.duration_since(self.backend.start_time).as_millis() as u32;
         self.compositor.send_frame_callbacks(time);
         if let Err(error) = self.compositor.flush_clients() {
             warn!(%error, "cannot flush Wayland clients");
         }
+    }
 
-        // Leave clients some time to react to frame callbacks and submit new
-        // buffers before the next repaint.
-        self.schedule_render(self.backend.frame_duration.mul_f64(0.6));
+    fn rescan_outputs(&mut self) {
+        let backend = &mut self.backend;
+        if !backend.manager.device().is_active() {
+            return;
+        }
+        let connectors = match connected_outputs(backend.manager.device()) {
+            Ok(connectors) => connectors,
+            Err(error) => {
+                warn!(%error, "cannot refresh DRM connectors");
+                return;
+            }
+        };
+        let previous_count = backend.outputs.len();
+        backend.outputs.retain(|head| {
+            connectors.iter().any(|(connector, crtc, mode)| {
+                connector.handle() == head.connector && *crtc == head.crtc && *mode == head.mode
+            })
+        });
+        let mut changed = previous_count != backend.outputs.len();
+        for (connector, crtc, mode) in connectors {
+            if backend
+                .outputs
+                .iter()
+                .any(|head| head.connector == connector.handle())
+            {
+                continue;
+            }
+            match initialize_head(
+                &mut backend.manager,
+                &mut backend.renderer,
+                &backend.displays,
+                backend.disable_overlays,
+                &connector,
+                crtc,
+                mode,
+            ) {
+                Ok(head) => {
+                    changed = true;
+                    backend.outputs.push(head);
+                }
+                Err(error) => warn!(%error, "cannot enable a hotplugged output"),
+            }
+        }
+        if changed {
+            let layout = output_layout(&backend.displays, &mut backend.outputs);
+            backend.frame_duration = frame_interval(&backend.outputs);
+            self.compositor.set_drm_outputs(&layout);
+            info!(outputs = backend.outputs.len(), "DRM output layout changed");
+            self.request_redraw();
+        }
     }
 
     /// Periodic housekeeping shared with the Winit backend.
     fn tick(&mut self) {
-        let ipc_commands = &self.ipc_commands;
         let compositor = &mut self.compositor;
-        ipc_commands.dispatch_pending(|request| compositor.handle_ipc_request(request));
+        if let Some(ipc_commands) = &self.ipc_commands {
+            ipc_commands.dispatch_pending(|request| compositor.handle_ipc_request(request));
+        }
 
         let blanked_before = self.compositor.is_blanked();
         self.compositor.housekeeping();
@@ -256,43 +333,196 @@ fn find_primary_device(seat: &str) -> Result<PathBuf> {
         .context("no primary DRM device found on this seat")
 }
 
-/// Picks the first connected connector that has a usable CRTC and mode.
-fn pick_connector(
-    scanner: &mut DrmScanner,
-    device: &DrmDevice,
-) -> Result<(connector::Info, crtc::Handle, DrmMode)> {
-    let scan = scanner
+/// Collects usable connector/CRTC pairs in a deterministic left-to-right order.
+fn connected_outputs(device: &DrmDevice) -> Result<Vec<(connector::Info, crtc::Handle, DrmMode)>> {
+    let mut scanner: DrmScanner = DrmScanner::new();
+    let mut outputs = scanner
         .scan_connectors(device)
-        .context("cannot scan DRM connectors")?;
-
-    for event in scan {
-        let DrmScanEvent::Connected {
-            connector,
-            crtc: Some(crtc),
-        } = event
-        else {
-            continue;
-        };
-
-        let mode = connector
-            .modes()
-            .iter()
-            .find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
-            .or_else(|| connector.modes().first())
-            .copied();
-
-        if let Some(mode) = mode {
-            return Ok((connector, crtc, mode));
-        }
-    }
-
-    Err(anyhow!(
-        "no connected display with a usable CRTC and mode was found"
-    ))
+        .context("cannot scan DRM connectors")?
+        .into_iter()
+        .filter_map(|event| {
+            let DrmScanEvent::Connected {
+                connector,
+                crtc: Some(crtc),
+            } = event
+            else {
+                return None;
+            };
+            let mode = connector
+                .modes()
+                .iter()
+                .find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
+                .or_else(|| connector.modes().first())
+                .copied()?;
+            Some((connector, crtc, mode))
+        })
+        .collect::<Vec<_>>();
+    outputs.sort_by_key(|(connector, _, _)| {
+        (connector.interface().as_str(), connector.interface_id())
+    });
+    Ok(outputs)
 }
 
-pub fn run(config: Config, config_path: Option<PathBuf>) -> Result<()> {
+fn prepare_output(connector: &connector::Info, mode: WlMode, displays: &DisplaysConfig) -> Output {
+    let interface = connector.interface().as_str();
+    let (width, height) = connector.size().unwrap_or((0, 0));
+    let output = Output::new(
+        format!("{interface}-{}", connector.interface_id()),
+        PhysicalProperties {
+            size: (width as i32, height as i32).into(),
+            subpixel: connector.subpixel().into(),
+            make: "BubbleOS".into(),
+            model: format!("BubbleWM {interface}"),
+        },
+    );
+    let scale = displays
+        .outputs
+        .get(&output.name())
+        .map_or(1.0, |config| config.scale);
+    let scale = if scale.fract() == 0.0 {
+        Scale::Integer(scale as i32)
+    } else {
+        Scale::Fractional(scale)
+    };
+    output.set_preferred(mode);
+    output.change_current_state(Some(mode), Some(Transform::Normal), Some(scale), None);
+    output
+}
+
+fn initialize_head(
+    manager: &mut BubbleDrmManager,
+    renderer: &mut GlesRenderer,
+    displays: &DisplaysConfig,
+    disable_overlays: bool,
+    connector: &connector::Info,
+    crtc: crtc::Handle,
+    mode: DrmMode,
+) -> Result<DrmHead> {
+    let output = prepare_output(connector, WlMode::from(mode), displays);
+    let mut planes = manager
+        .device()
+        .planes(&crtc)
+        .context("cannot query the CRTC planes")?;
+    if disable_overlays {
+        planes.overlay.clear();
+    }
+    let scanout = manager
+        .initialize_output::<GlesRenderer, BubbleRenderElement>(
+            crtc,
+            mode,
+            &[connector.handle()],
+            &output,
+            Some(planes),
+            renderer,
+            &DrmOutputRenderElements::new(),
+        )
+        .map_err(|error| anyhow!("cannot initialize DRM output {}: {error}", output.name()))?;
+    Ok(DrmHead {
+        output,
+        scanout,
+        crtc,
+        connector: connector.handle(),
+        mode,
+        frame_pending: false,
+    })
+}
+
+fn frame_interval(heads: &[DrmHead]) -> Duration {
+    heads
+        .iter()
+        .filter_map(|head| head.output.current_mode())
+        .filter(|mode| mode.refresh > 0)
+        .map(|mode| Duration::from_secs_f64(1_000.0 / f64::from(mode.refresh)))
+        .min()
+        .unwrap_or(Duration::from_millis(16))
+}
+
+fn output_layout(
+    displays: &DisplaysConfig,
+    heads: &mut [DrmHead],
+) -> Vec<(Output, Point<i32, Logical>)> {
+    heads.sort_by_key(|head| {
+        let name = head.output.name();
+        (displays.primary.as_ref() != Some(&name), name)
+    });
+    let requested = |head: &DrmHead| {
+        displays
+            .outputs
+            .get(&head.output.name())
+            .and_then(|config| config.position)
+            .map(|[x, y]| Point::from((x, y)))
+    };
+    let logical_size = |head: &DrmHead| {
+        WlMode::from(head.mode)
+            .size
+            .to_f64()
+            .to_logical(head.output.current_scale().fractional_scale())
+            .to_i32_round()
+    };
+    let mut right = heads
+        .iter()
+        .filter_map(|head| Some(requested(head)?.x + logical_size(head).w))
+        .max()
+        .unwrap_or(0);
+    let positions = heads
+        .iter()
+        .map(|head| {
+            let size = logical_size(head);
+            let location = requested(head).unwrap_or_else(|| {
+                let point = (right, 0).into();
+                right += size.w;
+                point
+            });
+            Rectangle::new(location, size)
+        })
+        .collect::<Vec<_>>();
+    let overlap = positions.iter().enumerate().any(|(index, bounds)| {
+        positions[index + 1..]
+            .iter()
+            .any(|other| bounds.overlaps(*other))
+    });
+    if overlap {
+        warn!("configured DRM output positions overlap; placing outputs side by side");
+    }
+    let mut x = 0;
+    heads
+        .iter()
+        .zip(positions)
+        .map(|(head, bounds)| {
+            let location = if overlap { (x, 0).into() } else { bounds.loc };
+            x += bounds.size.w;
+            (head.output.clone(), location)
+        })
+        .collect()
+}
+
+pub fn run(config: Config, config_files: ConfigFiles) -> Result<()> {
+    let managed_socket = if std::env::args().any(|argument| argument == "--managed-session") {
+        let session_id = std::env::var("XDG_SESSION_ID").context("missing logind session ID")?;
+        Some(crate::session_sockets::wayland_socket_name(&session_id)?)
+    } else {
+        None
+    };
+    run_drm(config, config_files, None, managed_socket.as_deref())
+}
+
+pub(crate) fn run_greeter(config: Config, greeter: crate::greeter::Greeter) -> Result<()> {
+    run_drm(
+        config,
+        ConfigFiles::compositor(None, false),
+        Some(greeter),
+        None,
+    )
+}
+
+fn run_drm(
+    config: Config,
+    config_files: ConfigFiles,
+    greeter: Option<crate::greeter::Greeter>,
+    managed_socket: Option<&str>,
+) -> Result<()> {
     install_signal_handlers();
+    let is_greeter = greeter.is_some();
 
     let (mut session, session_notifier) =
         LibSeatSession::new().context("cannot open a libseat session")?;
@@ -303,19 +533,27 @@ pub fn run(config: Config, config_path: Option<PathBuf>) -> Result<()> {
         Display::new().context("cannot create the Wayland display")?;
     let display_handle = display.handle();
 
-    // Publish the Wayland socket before any worker thread starts so that
-    // clients spawned by the session inherit a usable environment.
-    let socket_source =
-        ListeningSocketSource::new_auto().context("cannot create a Wayland socket")?;
-    let socket_name = socket_source.socket_name().to_string_lossy().into_owned();
-    // SAFETY: no worker thread reads the environment before this point.
-    unsafe {
-        std::env::set_var("WAYLAND_DISPLAY", &socket_name);
-        std::env::set_var("XDG_SESSION_TYPE", "wayland");
-        std::env::set_var("XDG_CURRENT_DESKTOP", "BubbleWM");
-        std::env::set_var("XDG_SESSION_DESKTOP", "BubbleWM");
-    }
-    info!(name = %socket_name, "listening on the Wayland socket");
+    let socket_source = if is_greeter {
+        None
+    } else {
+        // Publish the Wayland socket before any worker thread starts so that
+        // clients spawned by the session inherit a usable environment.
+        let source = match managed_socket {
+            Some(name) => ListeningSocketSource::with_name(name),
+            None => ListeningSocketSource::new_auto(),
+        }
+        .context("cannot create a Wayland socket")?;
+        let socket_name = source.socket_name().to_string_lossy().into_owned();
+        // SAFETY: no worker thread reads the environment before this point.
+        unsafe {
+            std::env::set_var("WAYLAND_DISPLAY", &socket_name);
+            std::env::set_var("XDG_SESSION_TYPE", "wayland");
+            std::env::set_var("XDG_CURRENT_DESKTOP", "BubbleWM");
+            std::env::set_var("XDG_SESSION_DESKTOP", "BubbleWM");
+        }
+        info!(name = %socket_name, "listening on the Wayland socket");
+        Some(source)
+    };
 
     let device_path = find_primary_device(&seat_name)?;
     info!(path = %device_path.display(), "using DRM device");
@@ -340,46 +578,13 @@ pub fn run(config: Config, config_path: Option<PathBuf>) -> Result<()> {
     let mut renderer = unsafe { GlesRenderer::new(egl_context) }
         .context("cannot create the OpenGL ES renderer")?;
 
-    let mut scanner = DrmScanner::new();
-    let (connector, crtc, drm_mode) = pick_connector(&mut scanner, &drm)?;
-
-    let output_name = format!(
-        "{}-{}",
-        connector.interface().as_str(),
-        connector.interface_id()
-    );
-    let (physical_width, physical_height) = connector.size().unwrap_or((0, 0));
-    let output = Output::new(
-        output_name.clone(),
-        PhysicalProperties {
-            size: (physical_width as i32, physical_height as i32).into(),
-            subpixel: connector.subpixel().into(),
-            make: "BubbleOS".into(),
-            model: format!("BubbleWM {}", connector.interface().as_str()),
-        },
-    );
-    let wl_mode = WlMode::from(drm_mode);
-    output.set_preferred(wl_mode);
-    output.change_current_state(
-        Some(wl_mode),
-        Some(Transform::Normal),
-        Some(Scale::Integer(1)),
-        Some((0, 0).into()),
-    );
-    output.create_global::<CompositorStateData>(&display_handle);
-
-    let start_locked = (std::env::args().any(|argument| argument == "--locked")
-        || std::env::var("BUBBLEWM_LOCKED").is_ok_and(|value| value == "1"))
-        && config.lock.enabled;
-
-    let mut compositor = CompositorStateData::create(
-        &display_handle,
-        config,
-        config_path,
-        output.clone(),
-        start_locked,
-    )?;
-    compositor.update_shm_formats(renderer.shm_formats());
+    let displays = config.displays.clone();
+    let mut connectors = connected_outputs(&drm)?;
+    if is_greeter {
+        // Authentication UI uses the primary head. The desktop enables all
+        // scanouts after taking ownership of the seat.
+        connectors.truncate(1);
+    }
 
     let allocator = GbmAllocator::new(
         gbm.clone(),
@@ -401,14 +606,8 @@ pub fn run(config: Config, config_path: Option<PathBuf>) -> Result<()> {
         render_formats,
     );
 
-    let mut planes = manager
-        .device()
-        .planes(&crtc)
-        .context("cannot query the CRTC planes")?;
-
-    // Overlay planes are known to break scanout on the NVIDIA proprietary
-    // driver. The NVK stack also benefits from the conservative path.
-    if manager
+    // Overlay planes are known to break scanout on the NVIDIA proprietary driver.
+    let disable_overlays = manager
         .device()
         .get_driver()
         .map(|driver| {
@@ -416,28 +615,50 @@ pub fn run(config: Config, config_path: Option<PathBuf>) -> Result<()> {
             let description = driver.description().to_string_lossy().to_lowercase();
             name.contains("nvidia") || description.contains("nvidia")
         })
-        .unwrap_or(false)
-    {
-        planes.overlay.clear();
-    }
+        .unwrap_or(false);
 
-    let drm_output = manager
-        .initialize_output::<GlesRenderer, BubbleRenderElement>(
-            crtc,
-            drm_mode,
-            &[connector.handle()],
-            &output,
-            Some(planes),
+    let mut outputs = Vec::new();
+    for (connector, crtc, mode) in connectors {
+        match initialize_head(
+            &mut manager,
             &mut renderer,
-            &DrmOutputRenderElements::new(),
-        )
-        .map_err(|error| anyhow!("cannot initialize the DRM output: {error}"))?;
+            &displays,
+            disable_overlays,
+            &connector,
+            crtc,
+            mode,
+        ) {
+            Ok(head) => outputs.push(head),
+            Err(error) => warn!(%error, "cannot start a DRM output"),
+        }
+    }
+    let layout = output_layout(&displays, &mut outputs);
+    let frame_duration = frame_interval(&outputs);
+    let primary = layout
+        .first()
+        .context("no connected display with a usable CRTC and mode")?
+        .0
+        .clone();
+    let start_locked = (std::env::args().any(|argument| argument == "--locked")
+        || std::env::var("BUBBLEWM_LOCKED").is_ok_and(|value| value == "1"))
+        && config.lock.enabled;
+    let mut compositor = CompositorStateData::create(
+        &display_handle,
+        config,
+        config_files,
+        primary,
+        start_locked,
+        greeter,
+    )?;
+    compositor.set_drm_outputs(&layout);
+    compositor.enable_gpu_blur(true);
+    compositor.update_shm_formats(renderer.shm_formats());
 
-    let frame_duration = if wl_mode.refresh > 0 {
-        Duration::from_secs_f64(1_000.0 / wl_mode.refresh as f64)
-    } else {
-        Duration::from_millis(16)
-    };
+    let output_names = outputs
+        .iter()
+        .map(|head| head.output.name())
+        .collect::<Vec<_>>()
+        .join(",");
 
     let mut libinput =
         Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(session.clone().into());
@@ -445,18 +666,19 @@ pub fn run(config: Config, config_path: Option<PathBuf>) -> Result<()> {
         .udev_assign_seat(&seat_name)
         .map_err(|()| anyhow!("cannot assign libinput to the seat"))?;
 
+    let start_time = Instant::now();
     let backend = DrmBackend {
         _session: session,
         libinput,
         manager,
-        drm_output,
+        outputs,
+        displays,
+        disable_overlays,
         renderer,
-        crtc,
-        frame_pending: false,
         render_scheduled: false,
-        needs_redraw: true,
         frame_duration,
-        start_time: Instant::now(),
+        start_time,
+        last_frame_callbacks: start_time,
         keyboards: Vec::new(),
     };
 
@@ -464,8 +686,13 @@ pub fn run(config: Config, config_path: Option<PathBuf>) -> Result<()> {
         EventLoop::try_new().context("cannot create the DRM event loop")?;
     let handle = event_loop.handle();
 
-    let (ipc_runtime, ipc_commands) =
-        IpcRuntime::start_default().context("cannot initialize BubbleWM IPC")?;
+    let (ipc_runtime, ipc_commands) = if is_greeter {
+        (None, None)
+    } else {
+        let (runtime, commands) =
+            IpcRuntime::start_default().context("cannot initialize BubbleWM IPC")?;
+        (Some(runtime), Some(commands))
+    };
 
     let mut state = DrmState {
         compositor,
@@ -474,37 +701,40 @@ pub fn run(config: Config, config_path: Option<PathBuf>) -> Result<()> {
         ipc_commands,
     };
 
-    // Accept Wayland clients.
-    handle
-        .insert_source(socket_source, |stream, _, data: &mut DrmState| {
-            if let Err(error) = data.compositor.insert_client(stream) {
-                warn!(%error, "cannot register a Wayland client");
-            }
-        })
-        .map_err(|error| anyhow!("cannot insert the Wayland socket source: {error}"))?;
+    // The greeter owns its input and screen. Only desktop sessions accept
+    // Wayland clients or expose the desktop control socket.
+    if let Some(socket_source) = socket_source {
+        handle
+            .insert_source(socket_source, |stream, _, data: &mut DrmState| {
+                if let Err(error) = data.compositor.insert_client(stream) {
+                    warn!(%error, "cannot register a Wayland client");
+                }
+            })
+            .map_err(|error| anyhow!("cannot insert the Wayland socket source: {error}"))?;
 
-    // Dispatch Wayland requests.
-    handle
-        .insert_source(
-            Generic::new(display, Interest::READ, Mode::Level),
-            |_, display, data: &mut DrmState| {
-                // SAFETY: the display is owned by this event source and is
-                // never dropped while the source is registered.
-                let display = unsafe { display.get_mut() };
-                match display.dispatch_clients(&mut data.compositor) {
-                    Ok(_) => {
-                        data.compositor.refresh();
-                        data.request_redraw();
+        // Dispatch Wayland requests.
+        handle
+            .insert_source(
+                Generic::new(display, Interest::READ, Mode::Level),
+                |_, display, data: &mut DrmState| {
+                    // SAFETY: the display is owned by this event source and is
+                    // never dropped while the source is registered.
+                    let display = unsafe { display.get_mut() };
+                    match display.dispatch_clients(&mut data.compositor) {
+                        Ok(_) => {
+                            data.compositor.refresh();
+                            data.request_redraw();
+                        }
+                        Err(error) => warn!(%error, "Wayland client dispatch failed"),
                     }
-                    Err(error) => warn!(%error, "Wayland client dispatch failed"),
-                }
-                if let Err(error) = data.compositor.flush_clients() {
-                    warn!(%error, "cannot flush Wayland clients");
-                }
-                Ok(PostAction::Continue)
-            },
-        )
-        .map_err(|error| anyhow!("cannot insert the Wayland display source: {error}"))?;
+                    if let Err(error) = data.compositor.flush_clients() {
+                        warn!(%error, "cannot flush Wayland clients");
+                    }
+                    Ok(PostAction::Continue)
+                },
+            )
+            .map_err(|error| anyhow!("cannot insert the Wayland display source: {error}"))?;
+    }
 
     // Vblank events drive frame completion and the next repaint.
     handle
@@ -526,8 +756,9 @@ pub fn run(config: Config, config_path: Option<PathBuf>) -> Result<()> {
                     info!("session paused");
                     data.backend.libinput.suspend();
                     data.backend.manager.pause();
-                    data.backend.frame_pending = false;
-                    data.backend.needs_redraw = true;
+                    for head in &mut data.backend.outputs {
+                        head.frame_pending = false;
+                    }
                 }
                 SessionEvent::ActivateSession => {
                     info!("session resumed");
@@ -536,7 +767,12 @@ pub fn run(config: Config, config_path: Option<PathBuf>) -> Result<()> {
                     }
                     match data.backend.manager.activate(false) {
                         Ok(()) => {
-                            data.backend.frame_pending = false;
+                            for head in &mut data.backend.outputs {
+                                head.frame_pending = false;
+                            }
+                            if data.ipc_commands.is_some() {
+                                data.rescan_outputs();
+                            }
                             data.request_redraw();
                         }
                         Err(error) => warn!(%error, "cannot activate the DRM device"),
@@ -545,6 +781,20 @@ pub fn run(config: Config, config_path: Option<PathBuf>) -> Result<()> {
             },
         )
         .map_err(|error| anyhow!("cannot insert the session notifier source: {error}"))?;
+
+    if !is_greeter {
+        let device_id = std::fs::metadata(&device_path)?.rdev();
+        let udev = UdevBackend::new(&seat_name).context("cannot monitor DRM connector changes")?;
+        handle
+            .insert_source(udev, move |event, _, data| {
+                if let UdevEvent::Changed { device_id: changed } = event
+                    && changed == device_id
+                {
+                    data.rescan_outputs();
+                }
+            })
+            .map_err(|error| anyhow!("cannot register the DRM hotplug source: {error}"))?;
+    }
 
     // Physical input.
     let libinput_backend = LibinputInputBackend::new(state.backend.libinput.clone());
@@ -562,6 +812,11 @@ pub fn run(config: Config, config_path: Option<PathBuf>) -> Result<()> {
             }
 
             data.compositor.process_input_event(event);
+            // Input must reach clients even when the scene has no damage
+            // and a redraw would not generate another vblank callback.
+            if let Err(error) = data.compositor.flush_clients() {
+                warn!(%error, "cannot flush Wayland clients");
+            }
             data.request_redraw();
         })
         .map_err(|error| anyhow!("cannot insert the libinput source: {error}"))?;
@@ -577,12 +832,16 @@ pub fn run(config: Config, config_path: Option<PathBuf>) -> Result<()> {
         )
         .map_err(|error| anyhow!("cannot insert the housekeeping timer: {error}"))?;
 
-    info!(output = %output_name, "BubbleWM DRM compositor is ready");
+    if is_greeter {
+        info!(output = %output_names, "BubbleGreeter is ready");
+    } else {
+        info!(output = %output_names, "BubbleWM DRM compositor is ready");
+    }
     state.request_redraw();
 
     let mut event_loop_error = None;
     loop {
-        if shutdown_requested() {
+        if shutdown_requested() || state.compositor.greeter_finished() {
             break;
         }
 
@@ -600,11 +859,16 @@ pub fn run(config: Config, config_path: Option<PathBuf>) -> Result<()> {
         }
     }
 
+    let greeter_outcome = state.compositor.greeter_outcome();
     drop(state);
+    drop(event_loop);
     drop(ipc_runtime);
     info!("BubbleWM DRM backend stopped");
     if let Some(error) = event_loop_error {
         return Err(error).context("DRM event loop failed");
+    }
+    if let Some(result) = greeter_outcome {
+        result.context("cannot submit the login attempt")?;
     }
     Ok(())
 }

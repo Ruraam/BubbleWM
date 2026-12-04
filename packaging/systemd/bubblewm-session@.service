@@ -1,0 +1,25 @@
+[Unit]
+Description=BubbleSession graphical login on tty%i
+Requires=systemd-logind.service
+Wants=systemd-user-sessions.service
+After=systemd-logind.service systemd-user-sessions.service systemd-udev-trigger.service getty@tty%i.service
+Conflicts=getty@tty%i.service
+ConditionPathExists=/etc/bubblewm/greeter-%i.conf
+StartLimitIntervalSec=30s
+StartLimitBurst=5
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/bubblewm/greeter-%i.conf
+TTYPath=/dev/tty%i
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+TTYReset=yes
+ExecStartPre=/usr/bin/chvt %i
+ExecStart=/usr/bin/bubblewm-session serve /dev/tty%i $BUBBLEWM_USERS
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=graphical.target

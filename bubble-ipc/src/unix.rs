@@ -5,16 +5,22 @@
 //! to the compositor thread through a bounded channel when shared state is needed.
 
 use std::{
-    fs::{self, DirBuilder},
+    fs::{self, DirBuilder, File, OpenOptions},
     io::{BufReader, ErrorKind},
     os::unix::{
-        fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Duration,
+};
+
+use rustix::{
+    fs::{FlockOperation, flock},
+    io::Errno,
+    net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with},
 };
 
 use super::{
@@ -132,16 +138,93 @@ pub fn default_socket_path() -> Result<PathBuf, ServerError> {
         .ok_or(ServerError::RuntimeDirectoryUnavailable)?;
 
     validate_directory(&runtime_dir, false)?;
-    let app_dir = runtime_dir.join("bubblewm");
+    let path = runtime_dir.join(SOCKET_RELATIVE_PATH);
+    let app_dir = path.parent().expect("IPC socket has a parent directory");
 
-    match DirBuilder::new().mode(PRIVATE_DIR_MODE).create(&app_dir) {
+    match DirBuilder::new().mode(PRIVATE_DIR_MODE).create(app_dir) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(ServerError::Io(error)),
     }
 
-    validate_directory(&app_dir, true)?;
-    Ok(app_dir.join("control.sock"))
+    validate_directory(app_dir, true)?;
+    Ok(path)
+}
+
+/// Removes an abandoned BubbleWM IPC socket from an existing user runtime
+/// directory. A listener, a symlink and a file of any other type are preserved.
+pub fn cleanup_default_socket(runtime_dir: &Path) -> Result<(), ServerError> {
+    let path = runtime_dir.join(SOCKET_RELATIVE_PATH);
+    let parent = path.parent().expect("IPC socket has a parent directory");
+    let directory = match open_socket_directory(parent) {
+        Err(ServerError::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    match flock(&directory, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {
+            clear_stale_socket(&path)?;
+            Ok(())
+        }
+        // A BubbleWM server is already updating this directory.
+        Err(Errno::WOULDBLOCK) => Ok(()),
+        Err(error) => Err(std::io::Error::from(error).into()),
+    }
+}
+
+fn open_socket_directory(path: &Path) -> Result<File, ServerError> {
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)?;
+    let metadata = directory.metadata()?;
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        return Err(ServerError::UnsafeDirectory(path.to_path_buf()));
+    }
+    Ok(directory)
+}
+
+/// Reports whether the path is occupied after reclaiming an abandoned socket.
+/// The caller holds the parent directory lock through any subsequent bind.
+fn clear_stale_socket(path: &Path) -> Result<bool, ServerError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Ok(true);
+    }
+
+    let address = SocketAddrUnix::new(path).map_err(std::io::Error::from)?;
+    let probe = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(std::io::Error::from)?;
+    match connect(&probe, &address) {
+        Ok(()) | Err(Errno::WOULDBLOCK | Errno::INPROGRESS) => Ok(true),
+        Err(Errno::NOENT) => Ok(false),
+        Err(Errno::CONNREFUSED) => {
+            match fs::symlink_metadata(path) {
+                Ok(current)
+                    if (metadata.dev(), metadata.ino()) != (current.dev(), current.ino()) =>
+                {
+                    return Ok(true);
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error.into()),
+            }
+            match fs::remove_file(path) {
+                Ok(()) => Ok(false),
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        }
+        Err(error) => Err(std::io::Error::from(error).into()),
+    }
 }
 
 /// Validates a directory without following a symbolic link.
@@ -194,28 +277,10 @@ impl UnixIpcServer {
         let parent = socket_path
             .parent()
             .ok_or_else(|| ServerError::UnsafeDirectory(socket_path.clone()))?;
-        validate_directory(parent, false)?;
-
-        match fs::symlink_metadata(&socket_path) {
-            Ok(metadata) => {
-                if !metadata.file_type().is_socket() {
-                    return Err(ServerError::SocketPathOccupied(socket_path));
-                }
-                match UnixStream::connect(&socket_path) {
-                    Ok(_) => return Err(ServerError::SocketPathOccupied(socket_path)),
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            ErrorKind::ConnectionRefused | ErrorKind::NotFound
-                        ) =>
-                    {
-                        fs::remove_file(&socket_path).map_err(ServerError::Io)?;
-                    }
-                    Err(error) => return Err(ServerError::Io(error)),
-                }
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(ServerError::Io(error)),
+        let directory = open_socket_directory(parent)?;
+        flock(&directory, FlockOperation::LockExclusive).map_err(std::io::Error::from)?;
+        if clear_stale_socket(&socket_path)? {
+            return Err(ServerError::SocketPathOccupied(socket_path));
         }
 
         let listener = UnixListener::bind(&socket_path).map_err(ServerError::Io)?;
@@ -435,6 +500,26 @@ mod tests {
             Err(ServerError::SocketPathOccupied(_))
         ));
         assert_eq!(fs::read_to_string(path).expect("read sentinel"), "keep me");
+    }
+
+    #[test]
+    fn cleanup_removes_abandoned_ipc_socket_and_preserves_live_listener() {
+        let runtime = tempfile::tempdir().unwrap();
+        let path = runtime.path().join(SOCKET_RELATIVE_PATH);
+        DirBuilder::new()
+            .mode(PRIVATE_DIR_MODE)
+            .create(path.parent().unwrap())
+            .unwrap();
+
+        let listener = UnixListener::bind(&path).unwrap();
+        cleanup_default_socket(runtime.path()).unwrap();
+        assert!(path.exists());
+        drop(listener);
+
+        cleanup_default_socket(runtime.path()).unwrap();
+        assert!(!path.exists());
+        cleanup_default_socket(runtime.path()).unwrap();
+        assert!(UnixIpcServer::bind(&path).is_ok());
     }
 
     #[test]

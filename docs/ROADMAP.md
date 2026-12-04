@@ -1,5 +1,34 @@
 # Roadmap
 
+## Prochaines étapes
+
+**Principe de thème.** BubbleColor publie les couleurs de BubbleOS.
+BubbleThemeEngine analyse le fond d’écran. Le mode manuel produit le même
+ensemble de rôles à partir des préférences BubbleSettings. Les icônes
+partagent le rôle Accent. Les couleurs de texte, de surface, d’état et de
+verre utilisent leurs rôles respectifs.
+
+BubbleWM dispose d’une session Wayland pilotée par BubbleSession et
+BubbleGreeter, avec des préférences par utilisateur. BubbleSettings propose
+l’aperçu de BubbleColor, du verre, des animations et des 64 icônes. Les
+scénarios Firefox à deux sorties, la restauration à 100 % et à 150 % ainsi que
+le verrouillage avec changement de VT ont été validés en DRM/KMS sous Debian
+13.8.
+
+| Priorité | Chantier | Critère de validation |
+| --- | --- | --- |
+| 1 | Stabiliser BubbleColor et le paquet Debian | Vérifier les palettes système et utilisateur, le mode manuel, le même accent dans le lanceur, la barre et les cadres, puis comparer le verre avec et sans Dual Kawase. Rejouer l’installation, la mise à jour en session active et les tests multi-écrans. |
+| 2 | Étendre le thème et terminer BubbleSettings | Relier la totalité des contrôles GTK de BubbleSettings, BubblePanel et les applications BubbleOS aux rôles publiés. Préparer les thèmes GTK et Qt des applications compatibles. Ajouter les profils, les réinitialisations, le placement, les raccourcis, les modules de barre et la confirmation temporisée des changements d’écran. Le parcours courant se fait entièrement dans l’interface. |
+| 3 | Compléter les tableaux de bord Wi-Fi et Bluetooth | Ajouter la saisie intégrée des clés Wi-Fi, l’appairage Bluetooth et des états d’erreur visibles. Valider sur du matériel réel avec NetworkManager, BlueZ et une gestion explicite des autorisations système. |
+| 4 | Développer BubbleFX et l’accessibilité | Finaliser les fondus des surfaces Wayland, les transitions multi-écrans, le mode mouvement réduit et les budgets de rendu. Développer ensuite les déformations élastiques et les transitions 3D. Vérifier la lisibilité à toutes les échelles et la navigation au clavier. |
+| 5 | Étendre l’installation aux autres distributions | Valider Debian et Ubuntu, puis les paquets Fedora et Arch. Tester la configuration PAM par distribution, la sélection de siège, l’installation neuve, la mise à jour et la récupération après échec. BubbleSession et BubbleGreeter restent les points d’entrée de la session BubbleWM. |
+| 6 | Intégrer BubbleWM à BubbleOS | Installer la session par défaut dans l’image système, intégrer le premier démarrage et le mode de récupération, puis vérifier l’installation et la mise à jour de l’image complète. |
+
+Réutiliser les VM et la connexion SSH pour les lots graphiques et de session.
+Réserver les redémarrages aux scénarios de démarrage, de noyau, de DRM/KMS
+et de récupération à froid. Conserver un résultat, les logs et les captures
+par scénario.
+
 ## 0.1.0 — Foundation
 - [x] Establish repository metadata and Rust project.
 - [x] Add typed TOML configuration with validation.
@@ -108,6 +137,10 @@
 - [x] Add a root-only `bubblewm-session` entry point with bounded stdin password input, VT validation and a fixed compositor/configuration target.
 - [x] Define and test a versioned, bounded worker-to-supervisor metadata frame with no password, command, D-Bus object path or systemd unit field.
 - [ ] Wire a private close-on-exec control socket into the worker lifecycle and validate the reported session against logind.
+- [x] Connect BubbleGreeter and BubbleSession on one dedicated VT; validate graphical login and return after logout in a Debian 13 VM.
+- [x] Add an opt-in systemd boot service and verify login from BubbleGreeter after a Debian 13 VM reboot.
+- [x] Recover from a login-supervisor or main-service crash and verify scope cleanup and return to BubbleGreeter in the Debian 13 VM.
+- [x] Verify login, forced compositor exit, scope cleanup and graphical reconnection in the Debian 13 VM.
 - [ ] Add a production greeter and a system-facing BubbleWM session supervisor that securely invokes the helper.
 - [ ] Install a distro-reviewed `bubblewm` PAM service (a Debian-compatible profile is available) and connect greeter login to the helper and account/session policy.
 - [ ] Start the selected user's PAM/logind session through a reviewed stack with `pam_systemd` exactly once; validate the session scope, `XDG_RUNTIME_DIR`, seat and VT metadata before starting the compositor.

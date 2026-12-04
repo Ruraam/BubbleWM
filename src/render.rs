@@ -32,6 +32,7 @@ smithay::backend::renderer::element::render_elements! {
     Animated=AnimatedElement<SpaceRenderElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>>,
     AnimatedMemory=AnimatedElement<MemoryRenderBufferRenderElement<GlesRenderer>>,
     AnimatedSolid=AnimatedElement<SolidColorRenderElement>,
+    Glass=crate::blur::GlassElement,
 }
 
 /// Wraps a render element with a compositor animation transform.
@@ -131,18 +132,12 @@ where
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
     ) -> Result<(), GlesError> {
-        let animated = self.animated();
-        let dst = if animated {
-            transform_geometry(dst, self.scale, self.offset)
-        } else {
-            dst
-        };
         self.inner.draw(
             frame,
             src,
             dst,
-            if animated { &[] } else { damage },
-            if animated { &[] } else { opaque_regions },
+            damage,
+            if self.animated() { &[] } else { opaque_regions },
         )
     }
 
@@ -247,6 +242,22 @@ impl Pixmap {
             buffer: memory_buffer(pixels, size),
             location,
             size,
+        }
+    }
+
+    pub fn from_scaled_rgba(pixels: &[u8], size: Size<i32, Buffer>, scale: i32) -> Self {
+        let transform = Transform::Normal;
+        Self {
+            buffer: MemoryRenderBuffer::from_slice(
+                pixels,
+                smithay::backend::allocator::Fourcc::Abgr8888,
+                size,
+                scale,
+                transform,
+                None,
+            ),
+            location: Point::default(),
+            size: size.to_logical(scale, transform),
         }
     }
 

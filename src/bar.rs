@@ -2,21 +2,23 @@
 //!
 //! The bar is rendered by the compositor itself and consumes the BubbleColor
 //! palette, so it follows the wallpaper without an external shell process.
-//! Only the active Wi-Fi SSID is displayed; no addresses or interface names.
+//! Connection names appear in the menus; the bar shows compact status icons.
 
 use smithay::utils::{Logical, Size};
 
 use crate::{
     config::Config,
+    icons::IconPalette,
     render::Pixmap,
     status::SessionStatus,
-    theme::{Rgb, ThemeDocument},
-    ui::{Canvas, Fonts, GlassBackdrop, GlassRegion, TRANSPARENT, UiColor, glass_tint},
+    theme::{Rgb, ThemeDocument, glass_colors},
+    ui::{Canvas, Fonts, GlassBackdrop, GlassRegion, TRANSPARENT, UiColor},
 };
 
 const PILL_GAP: i32 = 8;
 const PILL_PADDING: i32 = 12;
 const WORKSPACE_WIDTH: i32 = 30;
+const CONNECTIVITY_WIDTH: i32 = 36;
 const CLOCK_WIDTH: i32 = 96;
 const POWER_WIDTH: i32 = 36;
 const VOLUME_PADDING: i32 = 10;
@@ -26,7 +28,8 @@ const VOLUME_PADDING: i32 = 10;
 pub enum BarAction {
     Launcher,
     Workspace(u32),
-    Network,
+    Wifi,
+    Bluetooth,
     WindowMenu,
     ToggleMute,
     Lock,
@@ -75,39 +78,45 @@ struct BarColors {
     accent_soft: UiColor,
     on_accent: UiColor,
     warning: UiColor,
-    error: UiColor,
+    icon: UiColor,
     highlight: UiColor,
 }
 
 impl BarColors {
     fn from_config(config: &Config, theme: Option<&ThemeDocument>) -> Self {
-        let glass_alpha = config.effects.bar_opacity.clamp(0.0, 1.0);
+        let glass_alpha = if config.effects.enabled && config.effects.transparency {
+            (config.effects.bar_opacity * 255.0).round() as u8
+        } else {
+            255
+        };
+        let style = glass_colors(config, theme);
+        let icon = IconPalette::for_shell(config, theme).ink();
         if let Some(theme) = theme {
             let colors = &theme.colors;
             return Self {
-                glass: glass_tint(config, Some(theme), glass_alpha),
-                outline: rgba(colors.glass_border, 128),
-                text: rgba(colors.on_surface, 255),
-                muted: rgba(colors.on_surface_variant, 190),
+                glass: rgba(style.tint, glass_alpha),
+                outline: rgba(style.border, 128),
+                text: rgba(style.text, 255),
+                muted: rgba(style.text, 190),
                 accent: rgba(colors.primary, 255),
                 accent_soft: rgba(colors.primary_container, 90),
                 on_accent: rgba(colors.on_primary, 255),
                 warning: rgba(colors.warning, 255),
-                error: rgba(colors.error, 255),
-                highlight: rgba(colors.glass_highlight, 28),
+                icon,
+                highlight: rgba(style.highlight, 28),
             };
         }
         Self {
-            glass: glass_tint(config, None, glass_alpha),
-            outline: UiColor::from_css(&config.theme.accent, 0.42),
-            text: UiColor::from_css(&config.theme.foreground, 1.0),
-            muted: UiColor::from_css(&config.theme.foreground, 0.62),
+            glass: rgba(style.tint, glass_alpha),
+            outline: rgba(style.border, 128),
+            text: rgba(style.text, 255),
+            muted: rgba(style.text, 190),
             accent: UiColor::from_css(&config.theme.accent, 1.0),
             accent_soft: UiColor::from_css(&config.theme.accent, 0.35),
             on_accent: UiColor::from_css(&config.theme.background, 1.0),
             warning: UiColor::rgba(240, 184, 64, 255),
-            error: UiColor::rgba(220, 76, 86, 255),
-            highlight: UiColor::rgba(255, 255, 255, 26),
+            icon,
+            highlight: rgba(style.highlight, 28),
         }
     }
 }
@@ -158,12 +167,12 @@ pub fn render(
         if glow {
             canvas.glow_round_rect(x, y, width, height, radius, colors.accent, 5);
         }
-        canvas.fill_circle(x + PILL_PADDING + 4, y + height / 2, 4, colors.accent);
+        canvas.fill_circle(x + PILL_PADDING + 4, y + height / 2, 4, colors.icon);
         canvas.fill_circle(
             x + PILL_PADDING + 10,
             y + height / 2 - 3,
             2,
-            colors.accent.with_alpha(180),
+            colors.icon.with_alpha(180),
         );
         canvas.text(
             fonts,
@@ -184,10 +193,22 @@ pub fn render(
         x += width + PILL_GAP;
     }
 
-    if config.bar.show_wifi {
-        let ssid = model.status.ssid.as_deref().unwrap_or("hors ligne");
-        let text_width = fonts_text_width(fonts, ssid, 11.0, false);
-        let width = 20 + 6 + text_width + PILL_PADDING * 2 + 14;
+    for (visible, action, enabled) in [
+        (
+            config.bar.show_wifi,
+            BarAction::Wifi,
+            model.status.network_manager && model.status.wifi_enabled,
+        ),
+        (
+            config.bar.show_bluetooth,
+            BarAction::Bluetooth,
+            model.status.bluetooth_available && model.status.bluetooth_enabled,
+        ),
+    ] {
+        if !visible {
+            continue;
+        }
+        let width = CONNECTIVITY_WIDTH;
         draw_pill(
             &mut canvas,
             x,
@@ -199,48 +220,27 @@ pub fn render(
             glass,
             false,
         );
-        let connected = model.status.ssid.is_some();
-        draw_wifi_icon(
-            &mut canvas,
-            x + PILL_PADDING,
-            y + height / 2,
-            if connected {
-                colors.accent
-            } else {
-                colors.muted
-            },
-        );
-        canvas.text(
-            fonts,
-            ssid,
-            x + PILL_PADDING + 20 + 6,
-            y + (height - 14) / 2,
-            11.0,
-            if connected { colors.text } else { colors.muted },
-            false,
-        );
-        // A discreet chevron shows that the capsule opens the connectivity
-        // panel, without adding another visible label.
-        let chevron_x = x + width - PILL_PADDING - 4;
-        let chevron_y = y + height / 2 - 1;
-        canvas.line(
-            ((chevron_x - 3) as f32, (chevron_y - 2) as f32),
-            (chevron_x as f32, (chevron_y + 2) as f32),
-            1.4,
-            colors.muted,
-        );
-        canvas.line(
-            (chevron_x as f32, (chevron_y + 2) as f32),
-            ((chevron_x + 3) as f32, (chevron_y - 2) as f32),
-            1.4,
-            colors.muted,
-        );
+        let center = x + width / 2;
+        let color = colors.icon.with_alpha(if enabled { 255 } else { 165 });
+        match action {
+            BarAction::Wifi => draw_wifi_icon(
+                &mut canvas,
+                center - 8,
+                y + height / 2,
+                color,
+                model.status.signal.unwrap_or(0),
+            ),
+            BarAction::Bluetooth => {
+                crate::menu::draw_bluetooth_rune(&mut canvas, center - 1, y + height / 2, color);
+            }
+            _ => unreachable!(),
+        }
         hits.push(BarHit {
             x,
             y,
             width,
             height,
-            action: BarAction::Network,
+            action,
         });
         x += width + PILL_GAP;
     }
@@ -418,7 +418,7 @@ pub fn render(
             &mut canvas,
             right + POWER_WIDTH / 2,
             y + height / 2,
-            colors.error,
+            colors.icon,
         );
         hits.push(BarHit {
             x: right,
@@ -455,11 +455,7 @@ pub fn render(
             &mut canvas,
             right + VOLUME_PADDING,
             y + height / 2,
-            if model.status.muted {
-                colors.warning
-            } else {
-                colors.accent
-            },
+            colors.icon,
             model.status.muted,
         );
         canvas.text(
@@ -529,7 +525,7 @@ fn fonts_text_width(fonts: &Fonts, text: &str, size: f32, display: bool) -> i32 
     canvas.text_width(fonts, text, size, display)
 }
 
-fn draw_wifi_icon(canvas: &mut Canvas, x: i32, center_y: i32, color: UiColor) {
+fn draw_wifi_icon(canvas: &mut Canvas, x: i32, center_y: i32, color: UiColor, signal: u8) {
     for (index, height) in [4, 8, 12].into_iter().enumerate() {
         canvas.fill_round_rect(
             x + index as i32 * 6,
@@ -537,7 +533,11 @@ fn draw_wifi_icon(canvas: &mut Canvas, x: i32, center_y: i32, color: UiColor) {
             4,
             height,
             1,
-            color,
+            if usize::from(signal).div_ceil(34) > index {
+                color
+            } else {
+                color.with_alpha(85)
+            },
         );
     }
 }

@@ -6,7 +6,7 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-for command in apt-get awk cc loginctl systemd-analyze systemctl useradd userdel chpasswd openssl grep sed; do
+for command in apt-get awk dpkg-query loginctl systemd-analyze systemctl useradd userdel chpasswd openssl grep sed; do
     command -v "$command" >/dev/null 2>&1 || {
         echo "Missing command: $command" >&2
         exit 1
@@ -36,8 +36,14 @@ if [ "$pam_systemd_count" -ne 1 ]; then
     exit 1
 fi
 
-apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential libpam0g-dev libsystemd-dev
+packages="build-essential libpam0g-dev libsystemd-dev"
+for package in $packages; do
+    if [ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null)" != installed ]; then
+        apt-get update
+        DEBIAN_FRONTEND=noninteractive apt-get install -y $packages
+        break
+    fi
+done
 
 test_user="bwm-pam-test"
 test_password=$(openssl rand -hex 24)
@@ -101,6 +107,8 @@ writer_pid=
 escaped_pid=
 scope_to_stop=
 cleanup() {
+    status=$?
+    trap - EXIT
     if [ -z "$scope_to_stop" ] && [ -f "$test_log" ]; then
         scope_to_stop=$(sed -n 's/^SESSION_ID=[^ ]* SCOPE=\([^ ]*\).*/\1/p' "$test_log")
     fi
@@ -131,13 +139,30 @@ cleanup() {
         probe_pid=
     fi
     if [ "$test_user_created" -eq 1 ]; then
-        userdel -r "$test_user" >/dev/null 2>&1 || true
+        # The per-user systemd manager can outlive the PAM session scope.
+        if loginctl show-user "$test_user" >/dev/null 2>&1; then
+            loginctl terminate-user "$test_user" || status=1
+        fi
+        attempt=0
+        while id "$test_user" >/dev/null 2>&1; do
+            if userdel -r "$test_user" >"$test_tmpdir/userdel.log" 2>&1; then
+                break
+            fi
+            attempt=$((attempt + 1))
+            if [ "$attempt" -ge 25 ]; then
+                cat "$test_tmpdir/userdel.log" >&2
+                status=1
+                break
+            fi
+            sleep 0.2
+        done
     fi
     if [ "$pam_service_created" -eq 1 ]; then
         rm -f /etc/pam.d/bubblewm
     fi
     rm -f "$probe" "$test_log" "$test_log.state" "$test_log.failure"
     rm -rf "$test_tmpdir"
+    exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
